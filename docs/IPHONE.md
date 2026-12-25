@@ -34,6 +34,11 @@ Galaxios fails.
 1. **Set-up needs an Android phone.** `build/candidate.sh ... --no-phone` makes packages that
    skip it (`android/NOPHONE`). It runs the same commands as developer mode, which skips
    set-up on v1.0, but opens no root shell.
+   With set-up skipped, the home screen shows a tutorial that gets stuck at "Press the side
+   button to see your recently used apps", because no button here does that
+   ([upstream #13](https://github.com/Depth118/galaxy-watch-wearos/issues/13)). The packages
+   now end it by themselves. In an older one: restart the watch and tap the X on the left of
+   the "Hi there" screen, or leave the watch alone for 15 minutes.
 2. **Galaxios needs Android 12; this is Android 11.** `iphone/galaxios-android11.patch`
    changes that. On Android 11 the app waited for Bluetooth permissions that do not exist
    there, lacked one that does, and used a call that is missing (asking for the iPhone's

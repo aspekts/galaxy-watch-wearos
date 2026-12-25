@@ -17,6 +17,21 @@ setup_mode() {
     elif [ -f /data/r800-pair-mode ]; then echo pair
     else echo skip; fi
 }
+# The home screen shows its own tutorial when the set-up wizard has not. It stops
+# at "Press the side button to see your recently used apps": no button here opens
+# that list, and the step has no skip button, only a 15 minute limit (upstream
+# issue 13). TUTORIAL_SKIP is what its "Hi there" screen's X does. The home screen
+# may not be listening yet, so repeat until it has saved the tutorial as done.
+SYSUI=com.google.android.wearable.sysui
+tutorial_done() { $B grep -qs 'name="oobe_version.OobeService" value="[3-9]"' /data/user_de/0/$SYSUI/shared_prefs/*.xml /data/data/$SYSUI/shared_prefs/*.xml; }
+skip_tutorial() {
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        tutorial_done && return 0
+        /system/bin/am broadcast -a com.google.android.clockwork.action.TUTORIAL_SKIP -p $SYSUI > /dev/null 2>&1
+        $B sleep 5
+    done
+    tutorial_done
+}
 if dev; then SLOG=/oem/r800dev/sensors.log; else SLOG=/dev/null; fi
 # ---- lmkd (2026-11-18): the 16:0x freeze ran ~3 min of stalls with zero
 # low-memory kills, so lmkd reacts to stalls/thrashing sooner here. We start
@@ -403,6 +418,7 @@ fi
           /system/bin/pm disable-user --user 0 com.google.android.wearable.setupwizard
           /system/bin/am start -a android.intent.action.MAIN -c android.intent.category.HOME
           k "setup bypass done"
+          ( if skip_tutorial; then k "tutorial marked as done"; else k "tutorial not skipped"; fi ) &
       fi
       # HLPM for ambient (panel low-power mode, ~23 mA) is a kernel parameter:
       # run185+ defaults to normal mode at the lowest level, so select HLPM.

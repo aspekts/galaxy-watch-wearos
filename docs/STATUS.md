@@ -1,8 +1,12 @@
 # What this candidate changes, and what is proven
 
-This fork is upstream `main` (after v1.0) plus the changes below. **Nothing here has run
-on a watch with this exact combination.** "Field-tested" means that the author of that
-change ran it on their own SM-R800.
+This fork is upstream `main` (after v1.0) plus the changes below. "Field-tested" means
+that the author of that change ran it on their own SM-R800.
+
+**First install: 25 December 2026, one SM-R800 (from Tizen R800XXU1GWE2), `--no-phone`
+package.** The installer finished without an error, the watch boots Wear OS, and it charges.
+Bluetooth, Wi-Fi, battery life and everything else in [the test plan](TEST-PLAN.md) are
+still untested with this combination.
 
 Released v1.0 has the same `start.sh` and `android-helper.sh` as upstream `main`. What
 `main` adds after v1.0 is in the kernel and in the scripts that build the vendor image,
@@ -23,6 +27,7 @@ so flashing v1.0 gives you none of it.
 | A vendor image built from source loses Wi-Fi, sensors, GPS | Upstream PR #17 | v1.0's own image already has these entries |
 | Factory partition (CSA) mounted read-only could still be written (journal replay) | `noload` mount option, in both scripts | From the ext4 documentation; not run on a watch |
 | Set-up needs an Android phone | Optional `--no-phone` packages, and a patch that lets an iPhone app run on Android 11: [IPHONE.md](IPHONE.md) | Skipping uses the same commands as v1.0's developer mode. The app is built and checked on a PC. **Pairing with an iPhone was never tried** |
+| Tutorial stuck at "Press the side button" (#13) | With the phone set-up skipped, the helper ends the tutorial at boot, the way its own X button does. After a normal set-up it still has to be skipped by hand | Seen on an SM-R800. The fix follows the home screen's own code and is host-tested; **not yet run on a watch** |
 | Installer could write to a guessed partition | Rewritten checks, see below | Tested through its command line against a simulated watch |
 
 ## The installer
