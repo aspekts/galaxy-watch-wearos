@@ -1,7 +1,9 @@
 # Using the watch with an iPhone
 
-**Nobody has tried this on an SM-R800 yet.** The parts are built and checked on a PC; the
-Bluetooth link between this watch and an iPhone can only be tested after a flash.
+**First try: 25 December 2026, one SM-R800.** The app installs and runs, the watch paired
+with an iPhone through nRF Connect, stayed connected, and received an event from its
+notification service. Not confirmed yet: a notification shown on the watch, music, calls,
+reconnecting by itself, and battery life.
 
 Google's own app does not support iPhones. But every iPhone offers its notifications to
 paired Bluetooth accessories
@@ -17,7 +19,7 @@ notifications.
 | Notifications, clearing them | Yes | Should work |
 | Music control, camera button, iPhone battery | Yes | Should work |
 | Incoming calls: see, answer, decline | Yes | Should work, but talk on the iPhone: call audio on this port is broken (#23) |
-| Replying to messages | No, Apple does not allow it | No |
+| Replying to iMessages and texts | Yes, says its README (the way a car does), one person at a time | Unknown |
 | Internet through the iPhone | No | No. Use Wi-Fi, or the iPhone's hotspot |
 | Steps, heart rate, workouts in Apple Health | Yes, with a second app on the iPhone | Unknown. That app is signed for 7 days at a time with a free Apple ID |
 | Google account and Play Store on the watch | After a phone set-up | Unknown without one. Apps can be installed with `adb` |
