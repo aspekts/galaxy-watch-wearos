@@ -1,0 +1,132 @@
+bluetooth: keep the SoC out of SICD while the BCM43012 is on
+
+Field reports (upstream #12, #32): Android's Bluetooth process aborts on HCI
+command timeouts (typically 0x0803, Sniff Mode). On one watch, switching SICD
+off (/sys/power/cpupm/sicd) gave no crash in 5 h 47 min and 9 h 38 min; turning
+it back on brought the first crash within 52 s.
+
+Cause: SICD is entered when no registered block says it is busy. Samsung's
+Tizen driver (bcm43xx.c) registers "bluetooth" and the device tree lists it as
+a SICD blocker; the port's rfkill driver, which replaced it, never did, and the
+serial driver does not report uart5 either. So the SoC could stop the UART in
+the middle of an HCI exchange.
+
+Mark the chip busy from power-on to power-off. This is coarser than Samsung's
+driver, which allows SICD between transfers using HOST_WAKE as a wakeup: that
+line is not wired up in this port. The cost is idle power while Bluetooth is
+on; it has not been measured. Per-core power-down (cpuidle state1) and full
+suspend are not affected: only SICD looks at this list.
+
+Runtime switch: /sys/module/r800_bt_power/parameters/block_sicd (Y/N).
+
+Status: compiles, host-tested (tests/kernel); not yet run on a watch.
+Apply after r800-wearos.patch.
+
+diff --git a/drivers/misc/r800-bt-power.c b/drivers/misc/r800-bt-power.c
+--- a/drivers/misc/r800-bt-power.c
++++ b/drivers/misc/r800-bt-power.c
+@@ -7,19 +7,72 @@
+  *   gpios[1] = BT_WAKE  (gpg2-1, AP -> chip, held high while on: no LPM)
+  *   gpios[2] = HOST_WAKE (gpa1-2, chip -> AP, unused while the AP never sleeps)
+  * The Android Broadcom vendor library powers the chip through rfkill.
++ *
++ * While the chip is on it also counts as a busy block for SICD, the SoC's
++ * system-idle state ("bluetooth" in the device tree's idle-ip list; Samsung's
++ * driver does the same around each transfer). SICD stops uart5, and the chip
++ * cannot wake it: BT_WAKE is held high, so it never waits for the AP, and
++ * HOST_WAKE is not wired up. HCI replies that arrive in SICD can be lost, and
++ * Android then aborts its Bluetooth process on the command timeout.
++ *
++ * /sys/module/r800_bt_power/parameters/block_sicd: Y = as above (default),
++ * N = old behaviour, for comparing the two on a watch. Takes effect at once.
+  */
+ #include <linux/delay.h>
+ #include <linux/gpio.h>
+ #include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_gpio.h>
+ #include <linux/platform_device.h>
+ #include <linux/rfkill.h>
++#include <soc/samsung/exynos-cpupm.h>
+ 
+ struct r800_bt {
+ 	int en, wake;
+ 	struct rfkill *rfk;
+ };
++
++/* There is one Bluetooth chip, and its idle-ip entry cannot be unregistered. */
++static DEFINE_MUTEX(r800_bt_idle_lock);
++static int r800_bt_idle_ip = -1;
++static bool r800_bt_on;
++static bool block_sicd = true;
++
++static void r800_bt_update_idle(void)
++{
++	lockdep_assert_held(&r800_bt_idle_lock);
++	/* second argument: 0 = busy (no SICD), 1 = idle; index -1 is ignored */
++	exynos_update_ip_idle_status(r800_bt_idle_ip, !(r800_bt_on && block_sicd));
++}
++
++static void r800_bt_set_on(bool on)
++{
++	mutex_lock(&r800_bt_idle_lock);
++	r800_bt_on = on;
++	r800_bt_update_idle();
++	mutex_unlock(&r800_bt_idle_lock);
++}
++
++static int r800_bt_block_sicd_set(const char *val, const struct kernel_param *kp)
++{
++	int ret;
++
++	mutex_lock(&r800_bt_idle_lock);
++	ret = param_set_bool(val, kp);
++	if (!ret)
++		r800_bt_update_idle();
++	mutex_unlock(&r800_bt_idle_lock);
++	return ret;
++}
++
++static const struct kernel_param_ops r800_bt_block_sicd_ops = {
++	.set = r800_bt_block_sicd_set,
++	.get = param_get_bool,
++};
++module_param_cb(block_sicd, &r800_bt_block_sicd_ops, &block_sicd, 0644);
++MODULE_PARM_DESC(block_sicd, "keep the SoC out of SICD while Bluetooth is on");
+ 
+ static int r800_bt_set_block(void *data, bool blocked)
+ {
+@@ -29,7 +82,9 @@
+ 	if (blocked) {
+ 		gpio_set_value(bt->wake, 0);
+ 		gpio_set_value(bt->en, 0);
++		r800_bt_set_on(false);
+ 	} else {
++		r800_bt_set_on(true);	/* before the first HCI byte */
+ 		gpio_set_value(bt->en, 0);
+ 		msleep(20);
+ 		gpio_set_value(bt->en, 1);
+@@ -66,6 +121,13 @@
+ 		return ret;
+ 	}
+ 
++	/* Registering marks the entry busy; the chip is off until rfkill says so. */
++	mutex_lock(&r800_bt_idle_lock);
++	if (r800_bt_idle_ip < 0)
++		r800_bt_idle_ip = exynos_get_idle_ip_index("bluetooth");
++	r800_bt_update_idle();
++	mutex_unlock(&r800_bt_idle_lock);
++
+ 	bt->rfk = rfkill_alloc("bcm43012", &pdev->dev, RFKILL_TYPE_BLUETOOTH,
+ 			       &r800_bt_ops, bt);
+ 	if (!bt->rfk)
+@@ -87,6 +149,7 @@
+ 
+ 	rfkill_unregister(bt->rfk);
+ 	rfkill_destroy(bt->rfk);
++	r800_bt_set_on(false);
+ 	return 0;
+ }
+ 

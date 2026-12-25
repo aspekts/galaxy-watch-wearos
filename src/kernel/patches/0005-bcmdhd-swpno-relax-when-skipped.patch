@@ -1,0 +1,48 @@
+bcmdhd: software PNO: let the watch sleep again when a scan is skipped
+
+0001 takes an 8 s wakeup source each time its timer fires, so that an escan can
+finish. When the scan is skipped (already connected, another scan running, or no
+memory) nothing needs those 8 s, but the source stayed active until its timeout:
+8 s awake out of every 30 s for as long as the skip condition lasts. Release it
+on those paths. A running user scan holds its own wakelock.
+
+Status: compiles; not yet run on a watch.
+Apply after 0001.
+
+diff --git a/drivers/net/wireless/bcmdhd/wl_cfgscan.c b/drivers/net/wireless/bcmdhd/wl_cfgscan.c
+--- a/drivers/net/wireless/bcmdhd/wl_cfgscan.c
++++ b/drivers/net/wireless/bcmdhd/wl_cfgscan.c
+@@ -3482,13 +3482,16 @@
+ 	unsigned long flags;
+ 	int err;
+ 
+-	if (!r800_swpno_is_active() || !cfg || !ndev)
++	if (!r800_swpno_is_active() || !cfg || !ndev) {
++		__pm_relax(r800_swpno_st.ws);
+ 		return;
++	}
+ 	wiphy = bcmcfg_to_wiphy(cfg);
+ 
+ 	mutex_lock(&cfg->scan_sync);
+ 	if (!r800_swpno_is_active() || !cfg->sched_scan_req) {
+ 		mutex_unlock(&cfg->scan_sync);
++		__pm_relax(r800_swpno_st.ws);
+ 		return;
+ 	}
+ 	if (cfg->scan_request || cfg->sched_scan_running ||
+@@ -3497,6 +3500,7 @@
+ 		/* busy (user scan running) or already connected: try again later */
+ 		mutex_unlock(&cfg->scan_sync);
+ 		r800_swpno_arm(R800_SWPNO_MIN_S);
++		__pm_relax(r800_swpno_st.ws);	/* no scan to stay awake for */
+ 		return;
+ 	}
+ 
+@@ -3504,6 +3508,7 @@
+ 	if (!req) {
+ 		mutex_unlock(&cfg->scan_sync);
+ 		r800_swpno_arm(r800_swpno_st.interval_s);
++		__pm_relax(r800_swpno_st.ws);
+ 		return;
+ 	}
+ 	req->wiphy = wiphy;
