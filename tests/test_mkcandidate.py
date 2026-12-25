@@ -140,6 +140,27 @@ class Candidate(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn(p["sha256"], r.stdout)
 
+    def test_label_in_its_own_block(self):
+        # v1.0's vendor image has such a label; plain "rm" left its block marked as used.
+        t = f"{self.d}/t"
+        for n in ("a", "b"):
+            write(f"{t}/{n}", n)
+        img = f"{self.d}/small.img"
+        subprocess.run(["mke2fs", "-q", "-t", "ext4", "-I", "128", "-O", "^metadata_csum,^64bit", "-d", t, img, "4M"],
+                       check=True, capture_output=True)
+        lab = f"{self.d}/lab"
+        write(lab, LABEL)
+        for n in ("a", "b"):
+            subprocess.run(["debugfs", "-w", "-R", f"ea_set -f {lab} /{n} security.selinux", img],
+                           check=True, capture_output=True)
+        fs = mk.Ext4(img, self.d)
+        fs.check()
+        write(f"{self.d}/new", "new")
+        fs.put("/a", f"{self.d}/new")
+        fs.remove("/b")
+        fs.check()
+        self.assertEqual(fs.label("/a"), LABEL)
+
     def test_refuses(self):
         base = self.base()
         code, out = self.run_it(base)

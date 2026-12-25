@@ -137,7 +137,13 @@ class Ext4:
         return False
 
     def check(self):
+        """Require a clean file system. debugfs's rm leaves the block of a label that had
+        one of its own marked as used; e2fsck may free such blocks, and only those."""
         r = subprocess.run(["e2fsck", "-fn", self.path], capture_output=True, text=True)
+        faults = re.sub(r"(?m)^(Pass \d.*|Fix\? no|.*\*\*\*\*.*|.* files \(.*blocks|\s*)$", "", r.stdout).strip()
+        if r.returncode == 4 and re.fullmatch(r"Block bitmap differences: (\s+-(\d+|\(\d+--\d+\)))+", faults):
+            subprocess.run(["e2fsck", "-fp", self.path], capture_output=True)
+            r = subprocess.run(["e2fsck", "-fn", self.path], capture_output=True, text=True)
         if r.returncode:
             raise Stop(f"{os.path.basename(self.path)} fails e2fsck:\n{r.stdout[-1500:]}")
 
