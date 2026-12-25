@@ -64,11 +64,16 @@ Upstream PRs left out: #4 (contradicts the SICD evidence), #19 (performance), #2
 
 ## Rebuilding
 
-`build/kernel/build.sh` builds the kernel from pinned public sources and gives the same
-bytes each time. The port's patch is a diff against a private tree; 54 of its 61 base
-files match the public sources exactly, and `build/kernel/prepare.sh` recreates the other
-seven, which are Makefile and Kconfig lines (and one symlink). One setting is inferred:
-the Wi-Fi driver's chip option (BCM43013). Check Wi-Fi early in the test plan.
+`build/kernel/build.sh` builds the kernel from pinned public sources. Two clean builds in
+different folders on the same PC, with the same container image, gave the same `Image`:
+SHA-256 `08b43727c12b547372663ef56817836e67f24b2ca7bd1c2c512ed5371be540b6`. The container
+takes its packages from Alpine 3.21 without fixing their exact versions, so a later build
+or another PC may differ; that was not tested.
+
+The port's patch is a diff against a private tree; 54 of its 61 base files match the
+public sources exactly, and `build/kernel/prepare.sh` recreates the other seven, which
+are Makefile and Kconfig lines (and one symlink). One setting is inferred: the Wi-Fi
+driver's chip option (BCM43013). Check Wi-Fi early in the test plan.
 
 `build/mkcandidate.py` needs the official v1.0 `R800-WearOS.zip` from you, because the
 system, vendor and bootloader files are Google's and Samsung's. The scripts that made

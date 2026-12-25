@@ -3,8 +3,10 @@
 set -euo pipefail
 T=$1/build/$3; REPO=$2; VARIANT=$3; OUT=$4
 cd "$T"
-# Fixed build identity, so that the same sources give the same bytes.
+# Fixed build identity, so that two builds can be compared byte for byte.
 export KBUILD_BUILD_TIMESTAMP='Thu Jan  1 00:00:00 UTC 2026' KBUILD_BUILD_USER=r800 KBUILD_BUILD_HOST=build KBUILD_BUILD_VERSION=1
+# The build IDs cover debug data, which names the build folder: give it a fixed name.
+export KCFLAGS="-ffile-prefix-map=$T=/kernel" KAFLAGS="-ffile-prefix-map=$T=/kernel"
 MK="make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- HOSTCC=clang -j${JOBS:-8}"
 $MK olddefconfig > /dev/null
 mkdir -p "$OUT"
@@ -20,5 +22,5 @@ cp .config "$OUT/config"
 dtc -q -I dts -O dtb -S 133120 -o "$OUT/r800.dtb" "$REPO/src/dt/r800.dts"
 [ "$(stat -c %s "$OUT/r800.dtb")" -eq 133120 ] || { echo "dtb is not 133120 bytes"; exit 1; }
 cd "$OUT" && sha256sum Image r800.dtb config | tee SHA256SUMS
-strings -n 12 Image | grep -m1 '^Linux version'
+strings -n 12 Image > /tmp/strings; grep -m1 '^Linux version' /tmp/strings
 [ "$(stat -c %s Image)" -le 18737152 ] || { echo "Image does not fit the boot partition"; exit 1; }

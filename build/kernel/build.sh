@@ -4,8 +4,8 @@
 #
 #   build/kernel/build.sh [out dir]        default: out/kernel (git ignores it)
 #
-# Result: Image, r800.dtb, System.map, config, SHA256SUMS. The same sources give the
-# same bytes. Nothing here touches a watch. JOBS sets the number of compilers.
+# Result: Image, r800.dtb, System.map, config, SHA256SUMS. The same sources and container
+# image give the same bytes. Nothing here touches a watch. JOBS sets the number of compilers.
 set -e
 export MSYS_NO_PATHCONV=1    # Git Bash on Windows: leave /k and /repo alone
 R=$(cd "$(dirname "$0")/../.." && { pwd -W 2>/dev/null || pwd; })

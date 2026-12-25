@@ -94,10 +94,16 @@ if [ "$VARIANT" != base ]; then
 	done
 fi
 
+# The port replaces the kernel-headers archive with an empty file. Its time ends up in
+# the image, so fix it (as for /init below): then two builds can be compared.
+grep -q '^tar -cJf .* dummy$' kernel/gen_kheaders.sh
+sed -i "/^tar -cJf .* dummy\$/i touch -d '2026-01-01 00:00:00 UTC' /tmp/dummy" kernel/gen_kheaders.sh
+
 # --- initramfs: one static /init plus the console node
 mkdir -p r800-initramfs
 clang --target=aarch64-linux-gnu -ffreestanding -nostdlib -static -fno-stack-protector \
 	-fno-builtin -O2 -fuse-ld=lld -Wl,-e,_start -o r800-initramfs/init "$REPO/src/initramfs/init.c"
+touch -d '2026-01-01 00:00:00 UTC' r800-initramfs/init
 cat > r800-initramfs/list.txt <<L
 dir /dev 0755 0 0
 nod /dev/console 0600 0 0 c 5 1
