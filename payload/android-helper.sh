@@ -415,6 +415,9 @@ fi
       else
           /system/bin/settings put global device_provisioned 1
           /system/bin/settings put secure user_setup_complete 1
+          # As the wizard's own "skip" does. Without it Settings hides most of its
+          # menu and ignores the seven taps on the build number, without a message.
+          /system/bin/settings put system setup_wizard_has_run 1
           /system/bin/pm disable-user --user 0 com.google.android.wearable.setupwizard
           /system/bin/am start -a android.intent.action.MAIN -c android.intent.category.HOME
           k "setup bypass done"
@@ -595,9 +598,6 @@ fi
     # whole VM. rm /data/r800-setup-done (or RESET_DATA) to redo it.
     if [ ! -f /data/r800-setup-done ]; then
         ( /system/bin/settings put global device_name "Galaxy Watch"
-          # developer mode skips the setup wizard (it wants a paired phone);
-          # without this flag Settings only shows its short pre-pairing menu
-          dev && /system/bin/settings put system setup_wizard_has_run 1
           # NFC crash-loops forever on this hardware; pm uninstall --user 0 is
           # reversible with: cmd package install-existing <pkg>
           /system/bin/pm uninstall -k --user 0 com.android.nfc

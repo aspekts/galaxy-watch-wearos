@@ -39,6 +39,8 @@ Galaxios fails.
    ([upstream #13](https://github.com/Depth118/galaxy-watch-wearos/issues/13)). The packages
    now end it by themselves. In an older one: restart the watch and tap the X on the left of
    the "Hi there" screen, or leave the watch alone for 15 minutes.
+   Packages built before 26 December 2026 also left out the flag that set-up is over, so
+   Settings hid most of its menu and ignored the taps on the build number.
 2. **Galaxios needs Android 12; this is Android 11.** `iphone/galaxios-android11.patch`
    changes that. On Android 11 the app waited for Bluetooth permissions that do not exist
    there, lacked one that does, and used a call that is missing (asking for the iPhone's

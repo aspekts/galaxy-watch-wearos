@@ -302,8 +302,11 @@ def build(args, work):
     order = [i.name for i in images]
     result = {}
     for kind, mode, names in (("kernel", "update", ["dzImage"]),
+                              ("scripts", "update", ["dzImage", "user.img"]),
                               ("update", "update", ["dzImage", "csc.img", "user.img"]),
                               ("install", "install", order)):
+        if kind not in (args.only or ("kernel", "update", "install")):
+            continue
         out = package(os.path.join(args.out, f"R800-candidate-{kind}.tar"),
                       [(n, parts[n]) for n in order if n in names])
         safety.preflight([out], mode)
@@ -331,6 +334,9 @@ def main():
     p.add_argument("--commit", help="source commit to record")
     p.add_argument("--no-phone", action="store_true",
                    help="skip Wear OS's phone set-up, to use the watch without an Android phone")
+    p.add_argument("--only", action="append", choices=("kernel", "scripts", "update", "install"),
+                   help="write only this package; may be repeated (default: kernel, update, install). "
+                        "scripts is an update without the vendor image")
     p.add_argument("--unknown-base", action="store_true", help="accept a base other than the published zip")
     args = p.parse_args()
     if os.path.exists(args.out):

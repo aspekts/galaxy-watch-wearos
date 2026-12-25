@@ -99,6 +99,14 @@ class Candidate(unittest.TestCase):
     def test_no_phone(self):
         self.build_and_check("--no-phone")
 
+    def test_only_scripts(self):
+        code, out = self.run_it(self.base(), "--unknown-base", "--no-phone", "--only", "scripts")
+        self.assertEqual(code, 0, out)
+        name = "R800-candidate-scripts.tar.md5"
+        self.assertEqual(sorted(os.listdir(f"{self.d}/out")), [name, "manifest.json"])
+        with tarfile.open(f"{self.d}/out/{name}") as tar:
+            self.assertEqual(sorted(tar.getnames()), ["dzImage", "user.img"])
+
     def build_and_check(self, *extra):
         base = self.base()
         code, out = self.run_it(base, "--unknown-base", *extra)
