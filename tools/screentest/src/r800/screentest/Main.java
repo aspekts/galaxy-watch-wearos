@@ -26,7 +26,7 @@ public final class Main extends Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = getPreferences(MODE_PRIVATE);
-        for (int i = 0; i < fix.v.length; i++) fix.v[i] = prefs.getInt("v" + i, fix.v[i]);
+        for (int i = 0; i < fix.v.length; i++) fix.v[i] = prefs.getInt("w" + i, fix.v[i]);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         WindowManager.LayoutParams p = getWindow().getAttributes();
         p.screenBrightness = 1f;
@@ -38,7 +38,7 @@ public final class Main extends Activity {
 
     private void save() {
         SharedPreferences.Editor e = prefs.edit();
-        for (int i = 0; i < fix.v.length; i++) e.putInt("v" + i, fix.v[i]);
+        for (int i = 0; i < fix.v.length; i++) e.putInt("w" + i, fix.v[i]);
         e.apply();
         Log.i("r800screentest", "values " + Arrays.toString(fix.v));
     }

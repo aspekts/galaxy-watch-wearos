@@ -9,7 +9,9 @@ public final class Correction {
         "Circle up-down", "Soft edge"};
     public static final int[] MIN = {0, 0, 0, 0, 0, 0, 20, -60, -60, 0};
     public static final int[] MAX = {100, 100, 100, 100, 100, 100, 180, 60, 60, 60};
-    public static final int[] START = {100, 100, 100, 100, 100, 100, 150, 0, 0, 6};
+    /** A first guess for one worn SM-R800: position and size measured in photos of a grey
+     *  screen, colours estimated from them (blue worn most, so red and green come down). */
+    public static final int[] START = {57, 48, 100, 55, 55, 55, 165, 5, -8, 12};
     public final int[] v = START.clone();
 
     public void add(int setting, int by) {
