@@ -7,12 +7,18 @@ Samsung's bootloader stays.
 
 It works only on the SM-R800. It was developed and tested on one watch.
 
+> **This is a fork with an untested candidate.** It adds a safer installer, a Bluetooth
+> and power fix, and a rebuild from pinned sources. Read
+> [what is proven and what is not](docs/STATUS.md),
+> [how to go back](docs/RECOVERY.md), the [install checklist](docs/INSTALL-CHECKLIST.md)
+> and the [test plan](docs/TEST-PLAN.md) before you flash anything.
+
 ## What works
 
 - Display, touch, both buttons and the rotating bezel
 - Always-on display
 - Wi-Fi and Bluetooth, with the watch's own factory addresses
-- Pairing with a phone through the Wear OS app, and internet through the phone
+- Pairing with a phone through the Google Pixel Watch app, and internet through the phone
 - Play Store, Google apps and notifications
 - Gemini, by voice with "Hey Google" or by double-pressing the bottom button
 - Speaker and microphone
@@ -66,14 +72,14 @@ Steps:
 3. On the PC, start the flasher:
 
    ```
-   python3 installer/netodin.py --ap R800-WearOS.tar.md5
+   python installer/netodin.py --ap R800-WearOS.tar.md5
    ```
 
 4. Connect the PC to the watch's network. The watch connects to the flasher, checks
    the package, flashes it and restarts. The PC has no internet while it is on the
    watch's network.
 5. The first boot takes a minute or two. Follow the setup screen on the watch, and
-   pair it with the Wear OS app on your phone.
+   pair it with the Google Pixel Watch app on your Android phone.
 
 The install works on a watch that still has Samsung's retail bootloader. If the
 flash stops with an error after the bootloader step, put the
@@ -98,6 +104,17 @@ it, add the file to the payload before you build a package. The release has it o
 The scripts are in `build/`. The kernel patch, kernel config, device tree, HALs and
 tools are in `src/`. Google's and Samsung's images go in `images/`, which git
 ignores.
+
+The quick way, for the kernel and for a candidate package made from the official v1.0
+one, needs only Docker:
+
+```
+sh build/kernel/build.sh
+sh build/candidate.sh R800-WearOS.zip out/kernel out/candidate
+sh tests/run.sh
+```
+
+The original steps, which need donor images that are not public:
 
 1. Kernel: apply `src/kernel/r800-wearos.patch` to the AOSP Exynos 9110 4.19
    kernel, then the patches in `src/kernel/patches/` in order (each starts with
