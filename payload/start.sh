@@ -101,7 +101,8 @@ if [ -f /data/r800dev/android/BOOT_ANDROID ]; then
 	# factory one sits in CSA (p1) as /csa/.mac.info, as Tizen read it. Android
 	# has no CSA mount, so hand it to the driver now: bcmdhd's r800_mac
 	# parameter (kernel #102) is applied when the firmware starts.
-	$B mkdir -p /csa && $B mount -t ext4 -o ro /dev/mmcblk0p1 /csa 2> /dev/null &&
+	# noload: a plain ro mount would still replay the journal, i.e. write to CSA.
+	$B mkdir -p /csa && $B mount -t ext4 -o ro,noload /dev/mmcblk0p1 /csa 2> /dev/null &&
 		WMAC=$($B head -c 17 /csa/.mac.info 2> /dev/null | $B tr 'A-F' 'a-f'); $B umount /csa 2> /dev/null
 	if echo "$WMAC" | $B grep -qE '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' && [ "$WMAC" != 00:00:00:00:00:00 ]; then
 		echo $WMAC > /sys/module/bcmdhd/parameters/r800_mac; log "android: wlan0 factory MAC rc=$?"

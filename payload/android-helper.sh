@@ -29,7 +29,8 @@ $B mkdir -p /dev/block/bootdevice/by-name
 # itself works (Wi-Fi wakes the SoC, so the telnet shell still answers, and
 # wpcd holds its own wakelock on the charging pad), but the watch can hang
 # in it: 2026-11-16 it froze ~16 min into a sleep trial and needed a forced
-# restart. Opt in with android/SLEEP until that is fixed.
+# restart. Opt in with android/SLEEP, or without root and with a fallback
+# through deep-sleep.sh (started further down, once Android is up).
 [ -f /oem/r800dev/android/SLEEP ] || echo r800helper > /sys/power/wake_lock 2>/dev/null
 # Composer DECON overlays off by default (2026-11-19): A/B with the same
 # 30 s scroll had 10.7% of SysUI frames >16 ms with overlays vs 6.7% with
@@ -70,8 +71,10 @@ done
 # bluetooth/.bd_addr: NAP, UAP, LAP in hex on three lines). Set every boot,
 # before the Bluetooth stack starts; the HAL otherwise invents a random one,
 # and a pairing made with it breaks once the address changes.
+# noload: a plain read-only mount still replays the ext4 journal, which writes
+# to the one partition that no package can restore.
 C=/mnt/r800csa; $B mkdir -p $C
-if $B mount -t ext4 -o ro /dev/block/mmcblk0p1 $C 2>/dev/null; then
+if $B mount -t ext4 -o ro,noload /dev/block/mmcblk0p1 $C 2>/dev/null; then
     A=$($B tr -dc '0-9A-Fa-f' < $C/bluetooth/.bd_addr 2>/dev/null)
     $B umount $C
     [ ${#A} = 12 ] && /system/bin/setprop persist.service.bdroid.bdaddr \
@@ -462,6 +465,14 @@ fi
           touch /data/r800-memtrim3
           k "memory trims applied (/data/r800-memtrim3)"
       fi
+      # Bluetooth radio policy, once per /data lifetime: Wear OS treats this as a
+      # small-battery watch and turns the Bluetooth adapter off when it goes idle
+      # (OFF_USER_ABSENT), which also drops the phone link (upstream #12). Then
+      # it is the user's setting. Undo: settings delete global <name>.
+      if [ ! -f /data/r800-btpolicy ]; then
+          /system/bin/settings put global user_absent_radios_off_for_small_battery_enabled 0 &&
+              touch /data/r800-btpolicy && k "Bluetooth stays on when idle (/data/r800-btpolicy)"
+      fi
       # Touchscreen IDC (2026-11-19): with no IDC, InputReader treats the
       # internal touchscreen as touch.wake=0, so touches never wake the device.
       # A tilt-to-wake "peek" lights the screen while the power manager stays
@@ -534,6 +545,8 @@ fi
         fi
         $B sleep 7200
       done ) > /dev/null 2>&1 &
+    # Optional deep sleep with a fallback: settings global r800_deep_sleep
+    [ -x /oem/r800dev/deep-sleep.sh ] && /oem/r800dev/deep-sleep.sh > /dev/null 2>&1 &
     # CPU power-down idle state is disabled by default in the cpuidle driver;
     # with it (and SICD) both cores power down when idle.
     for c in 0 1; do echo 0 > /sys/devices/system/cpu/cpu$c/cpuidle/state1/disable 2>/dev/null; done
@@ -699,9 +712,17 @@ H
       d0=$(irq); tframe=$($B date +%s); last=0
       while :; do
         $B sleep 3
-        d=$(irq); now=$($B date +%s); e=$($B cat $HWCERR 2>/dev/null || echo 0)
-        [ "$d" != "$d0" ] && tframe=$now
-        d0=$d
+        # Only read what a decision needs: on quiet polls skip date, cat and the
+        # system-wide pidof. The rule and its thresholds are unchanged. By
+        # EmotionChipMissing (sm-r800-wearos-tools, MIT), who measured this loop
+        # at 2.3 % of a core before and 0.24 % after.
+        d=$(irq)
+        if [ "$d" != "$d0" ]; then tframe=$($B date +%s); d0=$d; fi
+        [ -s $HWCERR ] && read -r e < $HWCERR || continue
+        case "$e" in ''|*[!0-9]*) continue ;; esac
+        [ "$e" -ge "$tframe" ] || continue
+        now=$($B date +%s)
+        [ $((now - e)) -ge 5 ] && [ $((now - last)) -ge 60 ] || continue
         # grace: a freshly (re)started composer/SF logs errors while it comes up
         cp=$($B pidof android.hardware.graphics.composer@2.1-service)
         cage=$(( $($B cut -d. -f1 /proc/uptime) - $($B cut -d" " -f22 /proc/$cp/stat 2>/dev/null || echo 0) / 100 ))
