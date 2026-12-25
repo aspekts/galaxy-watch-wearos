@@ -56,13 +56,11 @@ Then follow [TEST-PLAN.md](TEST-PLAN.md).
 - **Android phone:** the watch presents itself as a Pixel Watch. An owner reports that it
   asks for the [Google Pixel Watch app](https://support.google.com/googlepixelwatch/answer/12652073),
   not the old Wear OS app. Google requires Android 8 or later for the first Pixel Watch.
-- **iPhone:** Google says iPhones are not supported.
-  [Merge](https://www.merge.watch/guides/does-wear-os-work-with-iphone/) is a third-party
-  app that claims notifications on iPhone for Wear OS 3 and later, and set-up without
-  Android for Galaxy Watches. It describes Samsung's own Wear OS watches; **nobody has
-  reported it on this port**. Expect to need an Android device for the first set-up.
+- **iPhone:** Google does not support it. A free watch app can bring notifications, music
+  control and call alerts, without an Android phone. Not tried on this watch yet: see
+  [IPHONE.md](IPHONE.md), and decide before you build, because the package differs.
 - **Android tablet:** Google's pages only mention phones and neither include nor exclude
   tablets. **Not proven.** It costs nothing to check, before flashing, whether the Play
   Store offers the Pixel Watch app on the tablet. If not, borrow a phone.
-- Without any phone, developer mode skips the set-up screen, but it opens a root shell on
-  the network. Use it only for tests.
+- Without any phone, build with `--no-phone`. Developer mode also skips the set-up screen,
+  but it opens a root shell on the network. Use it only for tests.

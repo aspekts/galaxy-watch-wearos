@@ -277,6 +277,11 @@ def build(args, work):
                  like="/r800dev/android-helper.sh", mode=0o755)
     if user.stat("/r800dev/android/DEV"):
         raise Stop("developer mode (a root shell on the network) is on in this package")
+    if args.no_phone:
+        empty = os.path.join(work, "NOPHONE")
+        open(empty, "w").close()
+        user.put("/r800dev/android/NOPHONE", empty, like="/r800dev/android-helper.sh", mode=0o644)
+        changes.append("user.img: android/NOPHONE, Wear OS's phone set-up is skipped")
     user.check()
     changes.append("user.img: start.sh, android-helper.sh, deep-sleep.sh")
 
@@ -318,6 +323,8 @@ def main():
     p.add_argument("--out", required=True, help="new directory for the packages")
     p.add_argument("--work", help="where to unpack (about 5 GB)")
     p.add_argument("--commit", help="source commit to record")
+    p.add_argument("--no-phone", action="store_true",
+                   help="skip Wear OS's phone set-up, to use the watch without an Android phone")
     p.add_argument("--unknown-base", action="store_true", help="accept a base other than the published zip")
     args = p.parse_args()
     if os.path.exists(args.out):

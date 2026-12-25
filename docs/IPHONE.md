@@ -1,0 +1,91 @@
+# Using the watch with an iPhone
+
+**Nobody has tried this on an SM-R800 yet.** The parts are built and checked on a PC; the
+Bluetooth link between this watch and an iPhone can only be tested after a flash.
+
+Google's own app does not support iPhones. But every iPhone offers its notifications to
+paired Bluetooth accessories
+([Apple's ANCS](https://developer.apple.com/library/archive/documentation/CoreBluetooth/Reference/AppleNotificationCenterServiceSpecification/Specification/Specification.html)),
+which is what sports watches use. [Galaxios](https://github.com/sherifrahim/galaxios) (MIT)
+is a free watch app that does this on newer Galaxy Watches. No iPhone app is needed for
+notifications.
+
+## What to expect
+
+| Feature | On newer watches | Here |
+|---|---|---|
+| Notifications, clearing them | Yes | Should work |
+| Music control, camera button, iPhone battery | Yes | Should work |
+| Incoming calls: see, answer, decline | Yes | Should work, but talk on the iPhone: call audio on this port is broken (#23) |
+| Replying to messages | No, Apple does not allow it | No |
+| Internet through the iPhone | No | No. Use Wi-Fi, or the iPhone's hotspot |
+| Steps, heart rate, workouts in Apple Health | Yes, with a second app on the iPhone | Unknown. That app is signed for 7 days at a time with a free Apple ID |
+| Google account and Play Store on the watch | After a phone set-up | Unknown without one. Apps can be installed with `adb` |
+
+Other apps: Bridge needs
+[Wear OS 4 or later](https://olabs.app/bridge/guides/android-watch-on-iphone-limitations/),
+so it is out. [Merge](https://www.merge.watch/guides/does-wear-os-work-with-iphone/) does not
+say which version it needs, is a subscription, and has
+[2.8 stars from 41 ratings](https://apps.apple.com/ca/app/id6698894276). Try it only if
+Galaxios fails.
+
+## What was in the way
+
+1. **Set-up needs an Android phone.** `build/candidate.sh ... --no-phone` makes packages that
+   skip it (`android/NOPHONE`). It runs the same commands as developer mode, which skips
+   set-up on v1.0, but opens no root shell.
+2. **Galaxios needs Android 12; this is Android 11.** `iphone/galaxios-android11.patch`
+   changes that. On Android 11 the app waited for Bluetooth permissions that do not exist
+   there, lacked one that does, and used a call that is missing (asking for the iPhone's
+   notification service in the watch's Bluetooth broadcast). WatchBridge and WristLink, which
+   say they support Wear OS 3, have the same three problems in their code. With the patch, the
+app builds, its 54 tests pass, and Google's checker finds no call that Android 11 lacks.
+
+Without that broadcast the iPhone does not list the watch in Settings. So the first
+connection comes from a Bluetooth app on the iPhone, after which the watch asks to pair. That
+step is the least certain one. In its favour:
+[Galaxios's own guide](https://github.com/sherifrahim/galaxios/blob/main/SETUP.md) suggests it
+when the iPhone does not list the watch, and [another project](https://github.com/unitenist/watchbridge)
+pairs without the broadcast.
+
+## Steps
+
+1. Build the packages with `--no-phone` at the end:
+   ```
+   sh build/candidate.sh R800-WearOS.zip out/kernel out/candidate --no-phone
+   ```
+   Install the `install` one and do steps 0 to 4 of [the test plan](TEST-PLAN.md). In its
+   step 1, expect the watch face instead of the set-up screen. Leave deep sleep off: with
+   it, notifications can be late.
+2. On the watch, join Wi-Fi. Then Settings > System > About, tap the build number 7 times, and
+   in Developer options turn on ADB debugging and Wireless debugging.
+3. Build the app (needs Android Studio, on Windows) and install it. The second script asks for
+   the pairing code that the watch shows:
+   ```
+   git clone https://github.com/sherifrahim/galaxios
+   cd galaxios
+   git checkout c32638d222b358ec7ba4bfe051136cd4278281e8
+   git apply PATH-TO-THIS-REPO/iphone/galaxios-android11.patch
+   powershell -ExecutionPolicy Bypass -File build.ps1
+   powershell -ExecutionPolicy Bypass -File install-watch.ps1
+   ```
+   It is normal that some permissions "could not be granted": Android 11 does not have them.
+4. On the watch: Galaxios > Get Started > Connect > Start Pairing.
+5. On the iPhone, install nRF Connect (free, from Nordic Semiconductor). Scan, find
+   **Galaxios**, tap **Connect**, then accept **Pair** and allow notifications. Ignore the
+   app's hint to look in Settings > Bluetooth: that needs Android 12.
+6. In Settings > Bluetooth, tap the (i) next to the watch and turn on **Share System
+   Notifications**. nRF Connect can go.
+7. Do not install Galaxios updates from the watch: they need Android 12.
+
+## Pass or fail
+
+- Lock the iPhone and send yourself a message: it shows on the watch.
+- Walk out of range for 5 minutes and come back: it reconnects by itself.
+- Restart both devices: the same.
+- 8 hours on the wrist: note the battery and any Bluetooth crash, and compare with step 6 of
+  the test plan.
+
+If pairing fails, nothing is lost: uninstall the app, and remove the watch on the iPhone.
+Going back to an Android phone means installing a package built without `--no-phone`, which
+erases the watch.

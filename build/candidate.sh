@@ -3,6 +3,8 @@
 # Run build/kernel/build.sh first. Needs Docker and about 10 GB in its storage.
 #
 #   build/candidate.sh <R800-WearOS.zip> <kernel out dir> <new out dir> [mkcandidate.py options]
+#
+# --no-phone makes packages that skip the phone set-up (docs/IPHONE.md).
 set -e
 export MSYS_NO_PATHCONV=1
 abs() { (cd "$1" && { pwd -W 2>/dev/null || pwd; }); }

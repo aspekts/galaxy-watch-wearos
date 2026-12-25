@@ -22,6 +22,7 @@ so flashing v1.0 gives you none of it.
 | Vibration settings crash, silent volumes, no PIN (#8, #32) | Upstream #8, put into v1.0's vendor image by `build/mkcandidate.py` | Field-tested by its author; the repackaging is tested on a made-up package |
 | A vendor image built from source loses Wi-Fi, sensors, GPS | Upstream PR #17 | v1.0's own image already has these entries |
 | Factory partition (CSA) mounted read-only could still be written (journal replay) | `noload` mount option, in both scripts | From the ext4 documentation; not run on a watch |
+| Set-up needs an Android phone | Optional `--no-phone` packages, and a patch that lets an iPhone app run on Android 11: [IPHONE.md](IPHONE.md) | Skipping uses the same commands as v1.0's developer mode. The app is built and checked on a PC. **Pairing with an iPhone was never tried** |
 | Installer could write to a guessed partition | Rewritten checks, see below | Tested through its command line against a simulated watch |
 
 ## The installer

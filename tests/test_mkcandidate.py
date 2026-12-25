@@ -94,8 +94,14 @@ class Candidate(unittest.TestCase):
         return r.returncode, r.stdout + r.stderr
 
     def test_builds_and_changes_only_what_it_says(self):
+        self.build_and_check()
+
+    def test_no_phone(self):
+        self.build_and_check("--no-phone")
+
+    def build_and_check(self, *extra):
         base = self.base()
-        code, out = self.run_it(base, "--unknown-base")
+        code, out = self.run_it(base, "--unknown-base", *extra)
         self.assertEqual(code, 0, out)
         info = json.load(open(f"{self.d}/out/manifest.json"))
         w = f"{self.d}/w"
@@ -115,6 +121,8 @@ class Candidate(unittest.TestCase):
         for n in ("start.sh", "android-helper.sh", "deep-sleep.sh"):
             self.assertEqual(mk.digest(u.read(f"/r800dev/{n}")), mk.digest(f"{ROOT}/payload/{n}"))
             self.assertEqual(u.stat(f"/r800dev/{n}")["mode"] & 0o777, 0o755)
+        self.assertEqual(bool(u.stat("/r800dev/android/NOPHONE")), bool(extra))
+        self.assertIsNone(u.stat("/r800dev/android/DEV"))
         shutil.copy(mk.Ext4(f"{w}/new/csc.img", w).read("/r800-android/vendor.img"), f"{w}/vendor.img")
         v = mk.Ext4(f"{w}/vendor.img", w)
         lib = open(v.read(mk.VIB), "rb").read()

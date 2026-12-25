@@ -9,6 +9,14 @@ k() { echo "<6>r800: $*" > /dev/kmsg; }
 # watch runs as a normal user watch.
 DEVF=/oem/r800dev/android/DEV
 dev() { [ -f $DEVF ]; }
+# What to do with Wear OS's phone set-up: wizard (leave it alone), pair or skip.
+# android/NOPHONE skips it for use without an Android phone, for example with an
+# iPhone. Unlike DEV it opens no shell and changes nothing else.
+setup_mode() {
+    if ! dev && [ ! -f /oem/r800dev/android/NOPHONE ]; then echo wizard
+    elif [ -f /data/r800-pair-mode ]; then echo pair
+    else echo skip; fi
+}
 if dev; then SLOG=/oem/r800dev/sensors.log; else SLOG=/dev/null; fi
 # ---- lmkd (2026-11-18): the 16:0x freeze ran ~3 min of stalls with zero
 # low-memory kills, so lmkd reacts to stalls/thrashing sooner here. We start
@@ -381,11 +389,12 @@ fi
     # the current one still boots into the Mobvoi/Wear setup screen.
     # Pair mode (touch /data/r800-pair-mode): leave the setup wizard alone so it can
     # pair with the phone's Pixel Watch app; it marks setup complete itself.
-    # User mode (no DEV): the setup wizard is never touched, so a new watch
-    # (blank /data) starts with Wear OS's own setup and pairs with the phone.
-    ( if ! dev; then
+    # User mode (no DEV, no NOPHONE): the setup wizard is never touched, so a new
+    # watch (blank /data) starts with Wear OS's own setup and pairs with the phone.
+    ( SM=$(setup_mode)
+      if [ $SM = wizard ]; then
           k "user mode: setup wizard left to Wear OS"
-      elif [ -f /data/r800-pair-mode ]; then
+      elif [ $SM = pair ]; then
           /system/bin/pm enable com.google.android.wearable.setupwizard
           k "pair mode: setup wizard left on"
       else

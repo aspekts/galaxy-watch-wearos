@@ -9,6 +9,6 @@ docker run --rm --network none -v "$R:/repo:ro" -e PYTHONDONTWRITEBYTECODE=1 -e 
 cd /repo
 for f in payload/*.sh; do busybox ash -n "$f"; done
 sh tests/kernel/run.sh > /tmp/1 2>&1 & A=$!
-busybox ash tests/payload/test_deep_sleep.sh > /tmp/2 2>&1 & B=$!
+(busybox ash tests/payload/test_setup_mode.sh && busybox ash tests/payload/test_deep_sleep.sh) > /tmp/2 2>&1 & B=$!
 python3 -W ignore -m unittest discover -s tests > /tmp/3 2>&1 & C=$!
 F=0; for p in $A $B $C; do wait $p || F=1; done; cat /tmp/1 /tmp/2 /tmp/3; exit $F'

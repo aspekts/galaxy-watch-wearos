@@ -10,7 +10,7 @@ It works only on the SM-R800. It was developed and tested on one watch.
 > **This is a fork with an untested candidate.** It adds a safer installer, a Bluetooth
 > and power fix, and a rebuild from pinned sources. Read
 > [what is proven and what is not](docs/STATUS.md),
-> [how to go back](docs/RECOVERY.md), the [install checklist](docs/INSTALL-CHECKLIST.md)
+> [how to go back](docs/RECOVERY.md), [use with an iPhone](docs/IPHONE.md), the [install checklist](docs/INSTALL-CHECKLIST.md)
 > and the [test plan](docs/TEST-PLAN.md) before you flash anything.
 
 ## What works

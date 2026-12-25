@@ -1,0 +1,194 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 12dd728..f1960fd 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -10,7 +10,7 @@ android {
+ 
+     defaultConfig {
+         applicationId = "com.watchbridge"
+-        minSdk = 31 // ANCS pairing needs addServiceSolicitationUuid (API 31)
++        minSdk = 30 // Below 31 the iPhone has to connect from a BLE app: see BleAdvertiser
+         targetSdk = 34
+         versionCode = (System.getenv("VERSION_CODE")?.toIntOrNull()) ?: 1
+         versionName = System.getenv("VERSION_NAME") ?: "0.1.0"
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 95a660d..e86b317 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -4,6 +4,10 @@
+ 
+     <!-- BLE permissions -->
+     <uses-permission android:name="android.permission.BLUETOOTH" />
++    <!-- Android 11: advertising, pairing and renaming the adapter need it -->
++    <uses-permission
++        android:name="android.permission.BLUETOOTH_ADMIN"
++        android:maxSdkVersion="30" />
+     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+diff --git a/app/src/main/java/com/watchbridge/MainActivity.kt b/app/src/main/java/com/watchbridge/MainActivity.kt
+index 66dda7a..b18044e 100644
+--- a/app/src/main/java/com/watchbridge/MainActivity.kt
++++ b/app/src/main/java/com/watchbridge/MainActivity.kt
+@@ -184,11 +184,7 @@ class MainActivity : ComponentActivity() {
+     }
+ 
+     private fun requiredPermissions(): List<String> {
+-        val required = mutableListOf(
+-            Manifest.permission.BLUETOOTH_SCAN,
+-            Manifest.permission.BLUETOOTH_CONNECT,
+-            Manifest.permission.BLUETOOTH_ADVERTISE
+-        )
++        val required = com.watchbridge.ble.BluetoothPermissions.required.toMutableList()
+         // POST_NOTIFICATIONS required on Android 13+
+         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+             required.add(Manifest.permission.POST_NOTIFICATIONS)
+diff --git a/app/src/main/java/com/watchbridge/ble/BleAdvertiser.kt b/app/src/main/java/com/watchbridge/ble/BleAdvertiser.kt
+index e39241d..a834724 100644
+--- a/app/src/main/java/com/watchbridge/ble/BleAdvertiser.kt
++++ b/app/src/main/java/com/watchbridge/ble/BleAdvertiser.kt
+@@ -13,6 +13,7 @@ import android.bluetooth.le.AdvertiseData
+ import android.bluetooth.le.AdvertiseSettings
+ import android.bluetooth.le.BluetoothLeAdvertiser
+ import android.content.Context
++import android.os.Build
+ import android.os.ParcelUuid
+ import android.util.Log
+ import com.watchbridge.ancs.AncsConstants
+@@ -171,7 +172,14 @@ class BleAdvertiser(private val context: Context) {
+         val advertiseData = AdvertiseData.Builder()
+             .setIncludeDeviceName(false)
+             .setIncludeTxPowerLevel(false)
+-            .addServiceSolicitationUuid(ParcelUuid(AncsConstants.ANCS_SERVICE_UUID))
++            .apply {
++                // Android 11 can't solicit. The iPhone then doesn't list the watch in Settings,
++                // but any BLE app (nRF Connect) can connect to it by name. That is enough: the
++                // incoming connection makes the watch bond, and a bonded watch may use ANCS.
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                    addServiceSolicitationUuid(ParcelUuid(AncsConstants.ANCS_SERVICE_UUID))
++                }
++            }
+             .build()
+ 
+         // Scan response: device name
+diff --git a/app/src/main/java/com/watchbridge/ble/BluetoothPermissions.kt b/app/src/main/java/com/watchbridge/ble/BluetoothPermissions.kt
+new file mode 100644
+index 0000000..2525340
+--- /dev/null
++++ b/app/src/main/java/com/watchbridge/ble/BluetoothPermissions.kt
+@@ -0,0 +1,29 @@
++package com.watchbridge.ble
++
++import android.Manifest
++import android.content.Context
++import android.content.pm.PackageManager
++import android.os.Build
++import androidx.core.content.ContextCompat
++
++/**
++ * The Bluetooth permissions the user has to allow. They exist since Android 12. Android 11
++ * grants BLUETOOTH and BLUETOOTH_ADMIN at install time and reports the newer ones as denied
++ * for ever, so nothing may wait for them there.
++ */
++object BluetoothPermissions {
++    val required: List<String> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++        listOf(
++            Manifest.permission.BLUETOOTH_SCAN,
++            Manifest.permission.BLUETOOTH_CONNECT,
++            Manifest.permission.BLUETOOTH_ADVERTISE
++        )
++    } else {
++        emptyList()
++    }
++
++    fun canConnect(context: Context): Boolean =
++        Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
++            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
++            PackageManager.PERMISSION_GRANTED
++}
+diff --git a/app/src/main/java/com/watchbridge/phone/VoiceMemo.kt b/app/src/main/java/com/watchbridge/phone/VoiceMemo.kt
+index 6afc163..e913fbb 100644
+--- a/app/src/main/java/com/watchbridge/phone/VoiceMemo.kt
++++ b/app/src/main/java/com/watchbridge/phone/VoiceMemo.kt
+@@ -27,7 +27,7 @@ class VoiceMemo(private val context: Context) {
+ 
+     fun start(): Boolean = runCatching {
+         file.delete()
+-        recorder = MediaRecorder(context).apply {
++        recorder = (if (android.os.Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()).apply {
+             setAudioSource(MediaRecorder.AudioSource.MIC)
+             setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+             setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+diff --git a/app/src/main/java/com/watchbridge/service/BootReceiver.kt b/app/src/main/java/com/watchbridge/service/BootReceiver.kt
+index 852d32a..5d02200 100644
+--- a/app/src/main/java/com/watchbridge/service/BootReceiver.kt
++++ b/app/src/main/java/com/watchbridge/service/BootReceiver.kt
+@@ -31,9 +31,7 @@ class BootReceiver : BroadcastReceiver() {
+             return
+         }
+         // The connectedDevice foreground service type requires this permission at start time
+-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT)
+-            != PackageManager.PERMISSION_GRANTED
+-        ) {
++        if (!com.watchbridge.ble.BluetoothPermissions.canConnect(context)) {
+             Log.w(TAG, "BLUETOOTH_CONNECT not granted, not starting the bridge")
+             return
+         }
+diff --git a/app/src/main/java/com/watchbridge/tile/ReconnectActivity.kt b/app/src/main/java/com/watchbridge/tile/ReconnectActivity.kt
+index 927f9b1..f879438 100644
+--- a/app/src/main/java/com/watchbridge/tile/ReconnectActivity.kt
++++ b/app/src/main/java/com/watchbridge/tile/ReconnectActivity.kt
+@@ -23,9 +23,7 @@ class ReconnectActivity : Activity() {
+         super.onCreate(savedInstanceState)
+ 
+         val paired = BondManager(this).getSavedBondedAddress() != null
+-        val canConnect = ContextCompat.checkSelfPermission(
+-            this, Manifest.permission.BLUETOOTH_CONNECT
+-        ) == PackageManager.PERMISSION_GRANTED
++        val canConnect = com.watchbridge.ble.BluetoothPermissions.canConnect(this)
+ 
+         // Asking for the iPhone means leaving Android mode
+         PhoneSwitch.use(this, PhoneSwitch.Phone.IPHONE)
+diff --git a/app/src/main/java/com/watchbridge/ui/CameraRemoteActivity.kt b/app/src/main/java/com/watchbridge/ui/CameraRemoteActivity.kt
+index 086419a..2e5460b 100644
+--- a/app/src/main/java/com/watchbridge/ui/CameraRemoteActivity.kt
++++ b/app/src/main/java/com/watchbridge/ui/CameraRemoteActivity.kt
+@@ -103,9 +103,7 @@ class CameraRemoteActivity : ComponentActivity() {
+ 
+     override fun onStart() {
+         super.onStart()
+-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+-            == PackageManager.PERMISSION_GRANTED
+-        ) {
++        if (com.watchbridge.ble.BluetoothPermissions.canConnect(this)) {
+             remote.start()
+         } else {
+             permissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+diff --git a/app/src/main/java/com/watchbridge/ui/MediaActivity.kt b/app/src/main/java/com/watchbridge/ui/MediaActivity.kt
+index 2c0871b..1e484ce 100644
+--- a/app/src/main/java/com/watchbridge/ui/MediaActivity.kt
++++ b/app/src/main/java/com/watchbridge/ui/MediaActivity.kt
+@@ -49,9 +49,7 @@ class MediaActivity : ComponentActivity() {
+         if (WatchBridgeService.isRunning) return
+         if (!SettingsManager(this).isOnboardingComplete) return
+         if (BondManager(this).getSavedBondedAddress() == null) return
+-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+-            != PackageManager.PERMISSION_GRANTED
+-        ) return
++        if (!com.watchbridge.ble.BluetoothPermissions.canConnect(this)) return
+ 
+         startForegroundService(
+             Intent(this, WatchBridgeService::class.java)
+diff --git a/install-watch.ps1 b/install-watch.ps1
+index 29ef508..e00851d 100644
+--- a/install-watch.ps1
++++ b/install-watch.ps1
+@@ -72,7 +72,7 @@ $watch = $watches[0]
+ $model = & $Adb -s $watch shell getprop ro.product.model
+ $sdk = [int](& $Adb -s $watch shell getprop ro.build.version.sdk)
+ Write-Host "`nFound watch $model (Android API $sdk)"
+-if ($sdk -lt 31) { Stop-WithMessage 'This watch is too old: the app needs Android API 31 or newer.' }
++if ($sdk -lt 30) { Stop-WithMessage 'This watch is too old: the app needs Android API 30 or newer.' }
+ 
+ # --- install ---
+ & $Adb -s $watch install -r $Apk
