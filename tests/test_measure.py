@@ -25,34 +25,36 @@ def wear():
     return np.dstack([1 - inside * a - ghost * b for a, b in ((.1, .06), (.2, .1), (.65, .1))])
 
 
-def photo(light, k, turn=4, gain=0.7, curve=1.15):
-    page = np.full((360, 360), 176.0)
+def photo(light, k, turn=4, gain=0.7, curve=1.15, table=0.3):
+    page = np.full((360, 360), 80.0)
     for x, y in m.DOTS:
         page[np.hypot(m.xx - x, m.yy - y) < 6] = 0
     for x, y in m.SQUARES:
-        page[int(y) - 12:int(y) + 12, int(x) - 12:int(x) + 12] = 123
-    lin = (page / 176) ** 2.2 * light[:, :, k] * (m.RADIUS < 180)
+        page[int(y) - 12:int(y) + 12, int(x) - 12:int(x) + 12] = 56
+    lin = (page / 80) ** 2.2 * light[:, :, k] * (m.RADIUS < 180)
     s, t = 2.7, np.radians(turn)
     A = np.array([[s * np.cos(t), -s * np.sin(t), 80], [s * np.sin(t), s * np.cos(t), 420], [1.5e-5, -1e-5, 1]])
     out = cv2.warpPerspective(np.kron(lin, np.ones((3, 3))), A @ np.array([[1 / 3, 0, 0], [0, 1 / 3, 0], [0, 0, 1]]),
                               (1152, 2048), flags=cv2.INTER_AREA)
     out = (cv2.GaussianBlur(out, (0, 0), 1.2) * gain) ** (1 / curve)
-    img = np.zeros((2048, 1152, 3))
-    img[:, :, 2 - k] = out
+    lit = cv2.warpPerspective(np.kron(np.ones((360, 360)) * (m.RADIUS < 195), np.ones((3, 3))),
+                              A @ np.diag([1 / 3, 1 / 3, 1]), (1152, 2048))
+    img = np.repeat(np.where(lit > .5, .01, table)[:, :, None], 3, 2)      # reflection, table
+    img[:, :, 2 - k] += out
     img = np.clip(img + np.random.default_rng(k).normal(0, .004, img.shape), 0, 1)
     return np.round(np.where(img < .0031308, img * 12.92, 1.055 * img ** (1 / 2.4) - .055) * 255).astype(np.uint8)
 
 
 @unittest.skipUnless(cv2, "needs opencv-python and scipy")
 class Measure(unittest.TestCase):
-    def run_it(self, **kw):
+    def run_it(self, colours=3, **kw):
         light = wear()
         with tempfile.TemporaryDirectory() as d:
             names = []
             for k, n in enumerate(("red", "green", "blue")):
                 names.append(f"{d}/{n}.jpg")
                 cv2.imwrite(names[-1], photo(light, k, **kw), [cv2.IMWRITE_JPEG_QUALITY, 88])
-            r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "screentest", "measure.py"), *names,
+            r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "screentest", "measure.py"), *names[:colours],
                                 "-o", f"{d}/gains"], capture_output=True, text=True)
             if r.returncode:
                 return r, None, None
@@ -69,6 +71,15 @@ class Measure(unittest.TestCase):
                   f"colours {left.mean(0).round(3)}")
             self.assertLess(np.std(left, axis=0).max(), .02)
             self.assertLess(np.ptp(left.mean(0)), .02)
+
+    def test_blue_gone(self):
+        r, w, g = self.run_it(colours=2)
+        self.assertIsNotNone(g, r.stderr)
+        left = (w * g)[m.RADIUS < 172]
+        self.assertLess(np.std(left[:, :2], axis=0).max(), .02)
+        self.assertGreater(np.median(left[:, 0]), .85)     # blue does not cost brightness
+        self.assertLess(g[180, 3, 2], .16)
+        self.assertGreater(g[180, 180, 2], .99)
 
     def test_overexposed_is_refused(self):
         r, _, _ = self.run_it(gain=1.6)

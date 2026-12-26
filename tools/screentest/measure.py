@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Make a correction map for a worn screen from photos of the Screen Test app's plain pages.
 
-    measure.py red.jpg green.jpg blue.jpg -o assets/gains [--preview look.png] [--level 0.5]
+    measure.py red.jpg green.jpg [blue.jpg] -o assets/gains [--preview look.png] [--level 0.5]
 
 The screen should fill the photo's width and must not be overexposed. Each photo is lined up
 by the page's five dots; the page's darker squares, of a known shade, give the camera's
 curve. The outermost ring of the screen is taken as unworn: it sets the brightness and the
-white that the rest is matched to. Needs numpy, scipy and opencv-python.
+white that the rest is matched to. Without a blue photo, blue counts as gone inside the round
+patch --patch and the rim is brought down to that. Needs numpy, scipy and opencv-python.
 """
 import argparse
 import itertools
@@ -19,7 +20,7 @@ from scipy.ndimage import gaussian_filter
 N, GAMMA = 360, 2.2
 DOTS = np.array([(80, 80), (280, 80), (80, 280), (280, 280), (105, 80)], np.float64)
 SQUARES = [(130, 130), (230, 130), (130, 230), (230, 230)]
-SHADE = 123 / 176
+SHADE = 56 / 80
 yy, xx = np.mgrid[:N, :N] + 0.5
 RADIUS = np.hypot(xx - N / 2, yy - N / 2)
 
@@ -33,10 +34,12 @@ def linear(img):
     return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
 
 
-def find_dots(ch, name):
-    """The homography from screen pixels to photo pixels."""
+def find_dots(ch, name, other=None):
+    """The homography from screen pixels to photo pixels. other: the brighter one of the
+    other two colours, to tell the screen from a lit table."""
     k = max(1, round(max(ch.shape) / 1000))
-    small = cv2.resize(ch, None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA)
+    own = ch if other is None else np.clip(ch - 0.9 * other, 0, None)
+    small = cv2.resize(own, None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA)
     lit = (small > 0.35 * np.percentile(small, 98)).astype(np.uint8)
     lit = cv2.morphologyEx(lit, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     n, lab, st, _ = cv2.connectedComponentsWithStats(lit)
@@ -90,7 +93,7 @@ def flat(path, k, name):
         raise Unusable(f"{path}: not a picture")
     raw = img[:, :, 2 - k]
     ch = linear(raw)
-    H, err, scale = find_dots(ch, name)
+    H, err, scale = find_dots(ch, name, linear(np.delete(img, 2 - k, 2).max(2)))
     m = 3                                              # three samples per pixel, then averaged
     up = H @ np.array([[1 / m, 0, 0.5 / m], [0, 1 / m, 0.5 / m], [0, 0, 1]])
     big = cv2.warpPerspective(cv2.GaussianBlur(ch, (0, 0), max(0.3, 0.4 * scale)), up, (N * m, N * m),
@@ -101,6 +104,8 @@ def flat(path, k, name):
     over = (clip[RADIUS < 178] > 0.05).mean()
     if over > 0.02:
         raise Unusable(f"{name}: overexposed over {over:.0%} of the screen; darken the photo")
+    # the black dots show what the glass reflects
+    s = s - np.median([np.median(s[np.hypot(xx - x, yy - y) < 3]) for x, y in DOTS])
     hide, ratio = RADIUS > 179, []
     for x, y in DOTS:
         hide |= np.hypot(xx - x, yy - y) < 11
@@ -135,22 +140,35 @@ def gains(light, level):
 
 def main():
     p = argparse.ArgumentParser(description="Correction map from photos of the plain pages")
-    p.add_argument("photo", nargs=3, help="red, green and blue page, in this order")
+    p.add_argument("photo", nargs="+", help="red, green and, if it still works, blue page, in this order")
+    p.add_argument("--patch", default="165,5,-8,12", help="without blue: size, offset right, offset down, soft edge")
     p.add_argument("-o", "--out", required=True, help="map for the app: assets/gains")
     p.add_argument("--level", type=float, help="brightness of the result, 0..1 (default: what an even screen allows)")
     p.add_argument("--preview", help="picture: measured light and gain, red green blue")
     a = p.parse_args()
+    if len(a.photo) not in (2, 3):
+        p.error("two or three photos")
     try:
         light = np.dstack([flat(f, k, n) for k, (f, n) in enumerate(zip(a.photo, ("red", "green", "blue")))])
     except Unusable as e:
         print(f"[-] {e}", file=sys.stderr)
         return 1
+    if len(a.photo) == 2:
+        size, dx, dy, edge = map(float, a.patch.split(","))
+        inside = np.clip((size + edge / 2 - np.hypot(xx - N / 2 - dx, yy - N / 2 - dy)) / max(edge, 1), 0, 1)
+        light = np.dstack([light, light[:, :, 1]])     # stands in, so that only red and green set the level
     g, level = gains(light, a.level)
+    if len(a.photo) == 2:
+        g[:, :, 2] = 0.15 + 0.85 * inside
+        light, g3 = light[:, :, :2], g
+        g = g[:, :, :2]
     left = np.clip(light, 0, None) ** (1 / GAMMA) * g
     seen = RADIUS < 178
     print(f"level {level:.0%} of the picture's scale, {level ** GAMMA:.0%} of the light; "
           f"uneven before {np.std(light[seen] ** (1 / GAMMA), axis=0).max():.1%}, after {np.std(left[seen], axis=0).max():.1%} "
           "(by these photos)")
+    if len(a.photo) == 2:
+        g, light = g3, np.dstack([light, 0.01 + 0.99 * (1 - inside)])
     out = np.full((N, N, 4), 255, np.uint8)
     out[:, :, :3] = np.clip(np.round(g * 256) - 1, 0, 255)
     with open(a.out, "wb") as f:

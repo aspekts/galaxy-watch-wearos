@@ -27,7 +27,7 @@ import java.util.Arrays;
 public final class Main extends Activity {
     private static final int SWITCH = 0, RED = 1, GREY = 4, ADJUST = 5, PAGES = 6;
     /** Plain colours below full power: a camera must not overexpose them. */
-    private static final int LEVEL = 176;
+    private static final int LEVEL = 80;
     private final Correction fix = new Correction();
     private SharedPreferences prefs;
     private boolean on, wholeWatch;
@@ -37,7 +37,7 @@ public final class Main extends Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = getPreferences(MODE_PRIVATE);
-        for (int i = 0; i < fix.v.length; i++) fix.v[i] = prefs.getInt("w" + i, fix.v[i]);
+        for (int i = 0; i < fix.v.length; i++) fix.v[i] = prefs.getInt("x" + i, fix.v[i]);
         on = prefs.getBoolean("on", true);
         wholeWatch = "ready".equals(property("debug.r800.screenfix"));
         measured = asset("gains");
@@ -76,7 +76,7 @@ public final class Main extends Activity {
     }
 
     private byte[] gains(int w, int h) {
-        return measured != null && measured.length == w * h * 4 ? measured : fix.gains(w, h);
+        return measured != null && measured.length == w * h * 4 ? fix.gains(measured) : fix.gains(w, h);
     }
 
     /** Tell the composer. It looks at the file with every frame, so draw one afterwards. */
@@ -101,13 +101,13 @@ public final class Main extends Activity {
 
     private void save() {
         SharedPreferences.Editor e = prefs.edit().putBoolean("on", on);
-        for (int i = 0; i < fix.v.length; i++) e.putInt("w" + i, fix.v[i]);
+        for (int i = 0; i < fix.v.length; i++) e.putInt("x" + i, fix.v[i]);
         e.apply();
         Log.i("r800screentest", "on " + on + " values " + Arrays.toString(fix.v));
     }
 
     private final class Screen extends View {
-        int page, setting = 1;
+        int page, setting = Correction.ALL + 1;
         private boolean held;
         private float left;
         private Bitmap bmp;
@@ -124,8 +124,8 @@ public final class Main extends Activity {
                     if (page == SWITCH) on = !on;
                     else if (page != ADJUST) page++;
                     else {
-                        int n = Correction.NAMES.length;
-                        setting = (setting + (e.getX() < getWidth() / 2f ? n - 1 : 1)) % n;
+                        int first = measured != null ? Correction.ALL : 0, n = Correction.NAMES.length - first;
+                        setting = first + (setting - first + (e.getX() < getWidth() / 2f ? n - 1 : 1)) % n;
                     }
                     save();
                     changed();
@@ -215,8 +215,8 @@ public final class Main extends Activity {
                 text(c, 24, .78f, "swipe left: photos");
             } else {
                 text(c, 14, .42f, Correction.NAMES[setting]);
-                text(c, 7, .57f, use ? fix.v[setting] + (setting < 6 ? "%" : "") : "OFF");
-                text(c, 24, .64f, measured != null ? "not used: measured map" : "tap a side: setting   drag up/down: value");
+                text(c, 7, .57f, use ? fix.v[setting] + (setting < 6 || setting >= Correction.ALL ? "%" : "") : "OFF");
+                text(c, 24, .64f, "tap a side: setting   drag up/down: value");
                 text(c, 24, .76f, "hold: compare without");
             }
             if (use && !wholeWatch) {

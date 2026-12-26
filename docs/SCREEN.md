@@ -24,10 +24,15 @@ for that wears the blue faster.
 
 1. Screen Test, swipe left: red. Photograph it from straight above, screen as wide as the
    photo, exposure locked and low: no glow, no white. Tap: green, blue. Same again.
-2. `python tools/screentest/measure.py red.jpg green.jpg blue.jpg -o tools/screentest/assets/gains`
-   lines the photos up, refuses overexposed ones and writes the map.
+2. `python tools/screentest/measure.py red.jpg green.jpg [blue.jpg] -o tools/screentest/assets/gains`
+   lines the photos up, takes off what the glass reflects, refuses overexposed ones and writes the map.
 3. `tools/screentest/build.sh` packs the map into the app; install that. Without a map the
-   app uses a round patch with ten settings (swipe to the last page).
+   app uses a round patch with its own settings (last page).
+
+Leave the blue photo out when blue is as good as gone in the middle. On the first watch
+measured it was: roughly 1 % of its light, estimated from photos that differ in exposure.
+White cannot come back then. The rim gives up its blue too, red and green are evened out,
+and "All green" (last page of the app) sets how warm the one remaining tone looks.
 
 The outermost ring counts as unworn and gives the white. If it is worn too, the result is
 even but not neutral. Maps belong to one watch and are not in git.
