@@ -7,3 +7,4 @@
 *.zip
 /out/
 __pycache__/
+/tools/screentest/assets/

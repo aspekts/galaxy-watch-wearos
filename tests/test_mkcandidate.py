@@ -73,6 +73,7 @@ class Candidate(unittest.TestCase):
         for n in mk.SCRIPTS_V1:
             write(f"{u}/r800dev/{n}", start or f"v1 {n}", 0o755)
         write(f"{u}/r800dev/android/BOOT_ANDROID", "")
+        write(u + mk.COMPOSER, "v1 composer")
         if dev:
             write(f"{u}/r800dev/android/DEV", "")
         self.dt = (b"EXYN".ljust(2048, b"\0") + b"D" * 133120)
@@ -106,6 +107,23 @@ class Candidate(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(f"{self.d}/out")), [name, "manifest.json"])
         with tarfile.open(f"{self.d}/out/{name}") as tar:
             self.assertEqual(sorted(tar.getnames()), ["dzImage", "user.img"])
+
+    def test_composer(self):
+        so = b"\x7fELF\x01\x01\x01".ljust(16, b"\0") + b"\x03\0\x28\0" + os.urandom(3000)
+        write(f"{self.d}/new.so", so)
+        code, out = self.run_it(self.base(), "--unknown-base", "--only", "scripts", "--composer", f"{self.d}/new.so")
+        self.assertEqual(code, 0, out)
+        with tarfile.open(f"{self.d}/out/R800-candidate-scripts.tar.md5") as tar:
+            tar.extract("user.img", f"{self.d}/w", filter="data")
+        subprocess.run(["debugfs", "-R", f"dump {mk.COMPOSER} {self.d}/got.so", f"{self.d}/w/user.img"],
+                       check=True, capture_output=True)
+        self.assertEqual(open(f"{self.d}/got.so", "rb").read(), so)
+
+    def test_composer_for_the_wrong_machine(self):
+        write(f"{self.d}/new.so", b"\x7fELF\x02\x01\x01".ljust(16, b"\0") + b"\x03\0\xb7\0")
+        code, out = self.run_it(self.base(), "--unknown-base", "--composer", f"{self.d}/new.so")
+        self.assertEqual(code, 1)
+        self.assertIn("not a 32-bit ARM library", out)
 
     def build_and_check(self, *extra):
         base = self.base()

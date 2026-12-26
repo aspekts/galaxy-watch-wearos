@@ -31,6 +31,7 @@
 #include <hardware/hardware.h>
 #include <hardware/gralloc.h>
 #include <hardware/hwcomposer.h>
+#include "screenfix.h"
 
 #define TAG "hwc-r800"
 #include <stdarg.h>
@@ -153,6 +154,15 @@ struct r800_hwc {
 	int ovl_n;                         /* this frame: layers marked HWC_OVERLAY by prepare() */
 	size_t ovl_idx[R800_MAX_DECON_WIN];
 	unsigned long ovl_frames, gpu_frames, ovl_fail;
+
+	/* correction of a worn screen (screenfix.h) */
+	struct screenfix fix_map;
+	int fix_state;                     /* 0: no buffers yet, 1: ready, -1: given up until reboot */
+	alloc_device_t *fix_alloc;
+	struct { buffer_handle_t buf; int stride, busy; } fix_buf[3];
+	int fix_next;
+	unsigned long fix_frames, fix_fail;
+	int64_t fix_ns;
 };
 
 static void fb_fill(struct r800_hwc *h, uint32_t col);
@@ -546,6 +556,126 @@ static size_t layer_stride(const hwc_display_contents_1_t *c)
 #define LAYER(c, i) ((hwc_layer_1_t *)((char *)(c)->hwLayers + (size_t)(i) * layer_stride(c)))
 
 /*
+ * ---- Correction of a worn screen ----
+ * SurfaceFlinger's finished frame is copied, corrected, into one of three buffers of our
+ * own, and that one goes to DECON the way the frame itself would have (wc_present). Any
+ * failure shows the frame uncorrected instead. debug.r800.screenfix.starts counts composer
+ * starts that corrected frames and did not reach 300 of them: after two in one boot the
+ * correction stays off until the next boot. debug.r800.screenfix=ready tells the app that
+ * this composer can do it.
+ */
+#ifndef SF_FILE
+#define SF_FILE "/data/data/r800.screentest/files/gains"
+#endif
+#define SF_STARTS "debug.r800.screenfix.starts"
+
+static int64_t mono_ns(void);
+
+static void fix_starts(int n)
+{
+	char v[8];
+	snprintf(v, sizeof(v), "%d", n);
+	__system_property_set(SF_STARTS, v);
+}
+
+static int fix_open(struct r800_hwc *h)
+{
+	const int w = (int)h->var.xres, ht = (int)h->var.yres;
+	char v[PROP_VALUE_MAX] = "";
+	int i, matched, err = 0;
+
+	__system_property_get(SF_STARTS, v);
+	if (atoi(v) >= 2) {
+		LOGE("screenfix: off until the next boot (%s starts did not last)", v);
+		return -1;
+	}
+	fix_starts(atoi(v) + 1);
+	if (!h->gralloc || h->gralloc->common.module_api_version >> 8 || gralloc_open(&h->gralloc->common, &h->fix_alloc) || !h->fix_alloc) {
+		LOGE("screenfix: no buffer allocator");
+		return -1;
+	}
+	for (i = 0; i < 3 && !err; i++) {
+		h->fix_buf[i].busy = -1;
+		err = h->fix_alloc->alloc(h->fix_alloc, w, ht, HAL_PIXEL_FORMAT_RGBA_8888,
+					  GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_SW_WRITE_OFTEN |
+					  GRALLOC_USAGE_HW_COMPOSER,
+					  &h->fix_buf[i].buf, &h->fix_buf[i].stride);
+		/* wc_present reads the stride from the handle */
+		if (!err && (!handle_ok(h->fix_buf[i].buf) ||
+			     handle_stride(h, h->fix_buf[i].buf, w, ht, &matched) != h->fix_buf[i].stride ||
+			     !matched))
+			err = -EINVAL;
+	}
+	LOGE("screenfix: buffers %s (%d), stride %d", err ? "FAILED" : "ok", err, h->fix_buf[0].stride);
+	return err ? -1 : 1;
+}
+
+/* Returns 0 when the corrected frame is on its way. Otherwise the frame is untouched,
+ * though its acquire fence may have been waited for. */
+static int fix_present(struct r800_hwc *h, hwc_layer_1_t *l, int *retire)
+{
+	const unsigned int w = h->var.xres, ht = h->var.yres;
+	void *src = NULL, *dst = NULL;
+	hwc_layer_1_t out;
+	int stride, matched, b = h->fix_next, ok = 0;
+	int64_t t;
+
+	if (!h->fix_map.on || h->fix_state < 0 || !l->handle || !handle_ok(l->handle))
+		return -1;
+	if (!h->fix_state && (h->fix_state = fix_open(h)) < 0)
+		return -1;
+	stride = handle_stride(h, l->handle, (int)w, (int)ht, &matched);
+	if (!matched)
+		return -1;
+	wait_fence(l->acquireFenceFd);
+	l->acquireFenceFd = -1;
+	wait_fence(h->fix_buf[b].busy);
+	h->fix_buf[b].busy = -1;
+	t = mono_ns();
+	if (!h->gralloc->lock(h->gralloc, l->handle, GRALLOC_USAGE_SW_READ_OFTEN, 0, 0, (int)w, (int)ht, &src)) {
+		if (!h->gralloc->lock(h->gralloc, h->fix_buf[b].buf, GRALLOC_USAGE_SW_WRITE_OFTEN, 0, 0,
+				      (int)w, (int)ht, &dst)) {
+			if (src && dst) {
+				sf_apply(&h->fix_map, src, (unsigned int)stride, dst,
+					 (unsigned int)h->fix_buf[b].stride, w, ht);
+				ok = 1;
+			}
+			h->gralloc->unlock(h->gralloc, h->fix_buf[b].buf);
+		}
+		h->gralloc->unlock(h->gralloc, l->handle);
+	}
+	t = mono_ns() - t;
+	if (ok) {
+		out = *l;
+		out.handle = h->fix_buf[b].buf;
+		ok = wc_present(h, &out, retire) == 0;
+		if (!ok) {
+			/* our buffer was refused: no reason to stop zero-copy for others */
+			h->zerocopy = 1;
+			h->fix_state = -1;
+			LOGE("screenfix: DECON refused the buffer, off until the next start");
+		}
+	}
+	if (!ok) {
+		if (++h->fix_fail >= 5) {
+			LOGE("screenfix: given up after %lu failures", h->fix_fail);
+			h->fix_state = -1;
+		}
+		return -1;
+	}
+	l->releaseFenceFd = -1;            /* already copied */
+	h->fix_buf[b].busy = *retire >= 0 ? dup(*retire) : -1;
+	h->fix_next = (b + 1) % 3;
+	h->fix_ns += t;
+	if (++h->fix_frames == 300)
+		fix_starts(0);
+	if (h->fix_frames == 1 || h->fix_frames == 300 || h->fix_frames % 18000 == 0)
+		LOGE("screenfix: frame %lu, %lld us each", h->fix_frames,
+		     (long long)(h->fix_ns / 1000 / (int64_t)h->fix_frames));
+	return 0;
+}
+
+/*
  * ---- Overlays (2026-11-18) ----
  * SurfaceFlinger composed every frame on the GPU (all layers CLIENT): a 37 s
  * scroll trace had it in drawLayers for 36.9 s, and the single Mali-T720
@@ -581,6 +711,8 @@ static int handle_geom(buffer_handle_t hnd, int w, int ht, int *stride, int *fmt
 static int ovl_enabled(struct r800_hwc *h)
 {
 	char v[PROP_VALUE_MAX] = "";
+	if (h->fix_map.on && h->fix_state >= 0)
+		return 0;       /* the correction needs the finished frame */
 	if (h->ovl_off || h->fmt_verified != 1 || !h->zerocopy || h->blanked ||
 	    h->power_mode != HWC_POWER_MODE_NORMAL)
 		return 0;
@@ -690,6 +822,8 @@ static int r800_prepare(hwc_composer_device_1_t *dev, size_t n, hwc_display_cont
 	if (n < 1 || !displays[0])
 		return 0;
 	h->no_buffer = 0;
+	if (sf_poll(&h->fix_map, SF_FILE, h->var.xres, h->var.yres))
+		LOGE("screenfix: %s", h->fix_map.on ? "on" : "off");
 	ok = ovl_enabled(h);
 	for (i = 0; i < displays[0]->numHwLayers; i++) {
 		hwc_layer_1_t *l = LAYER(displays[0], i);
@@ -805,7 +939,8 @@ static int r800_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents
 				fallback = l->handle;
 			l->releaseFenceFd = -1;
 			if (d == 0 && l->compositionType == HWC_FRAMEBUFFER_TARGET) {
-				if (!h->blanked && h->zerocopy && wc_present(h, l, &retire) == 0) {
+				if (!h->blanked && h->zerocopy &&
+				    (fix_present(h, l, &retire) == 0 || wc_present(h, l, &retire) == 0)) {
 					presented = 1;
 					continue;
 				}
@@ -1224,9 +1359,10 @@ static int r800_get_display_attributes(hwc_composer_device_1_t *dev, int disp, u
 static void r800_dump(hwc_composer_device_1_t *dev, char *buf, int len)
 {
 	struct r800_hwc *h = (struct r800_hwc *)dev;
-	snprintf(buf, len, "hwc-r800: %ux%u frames=%lu vsync=%d blanked=%d overlay frames=%lu gpu=%lu fail=%lu fmt=%d off=%d\n",
+	snprintf(buf, len, "hwc-r800: %ux%u frames=%lu vsync=%d blanked=%d overlay frames=%lu gpu=%lu fail=%lu fmt=%d off=%d screenfix=%d/%d frames=%lu\n",
 		 h->var.xres, h->var.yres, h->frames, h->vsync_enabled, h->blanked, h->ovl_frames,
-		 h->gpu_frames, h->ovl_fail, h->fmt_verified, h->ovl_off);
+		 h->gpu_frames, h->ovl_fail, h->fmt_verified, h->ovl_off,
+		 h->fix_map.on, h->fix_state, h->fix_frames);
 }
 
 static int r800_close(hw_device_t *dev)
@@ -1274,6 +1410,7 @@ static int r800_open(const hw_module_t *module, const char *name, hw_device_t **
 		     h->var.bits_per_pixel, h->fix.smem_len);
 	}
 	h->gralloc = load_gralloc();
+	__system_property_set("debug.r800.screenfix", "ready");
 	pthread_create(&h->vsync_thread, NULL, vsync_loop, h);
 	pthread_create(&h->idle_thread, NULL, doze_idle_loop, h);
 
