@@ -30,7 +30,7 @@ so flashing v1.0 gives you none of it.
 | Factory partition (CSA) mounted read-only could still be written (journal replay) | `noload` mount option, in both scripts | From the ext4 documentation; not run on a watch |
 | Set-up needs an Android phone | Optional `--no-phone` packages, and a patch that lets an iPhone app run on Android 11: [IPHONE.md](IPHONE.md) | Skipping uses the same commands as v1.0's developer mode. The app is built and checked on a PC. Pairing with an iPhone worked once; that page lists what is not confirmed |
 | Tutorial stuck at "Press the side button" (#13) | With the phone set-up skipped, the helper ends the tutorial at boot, the way its own X button does. After a normal set-up it still has to be skipped by hand | Seen on an SM-R800. The fix follows the home screen's own code and is host-tested. It was installed after the tutorial had been closed by hand, so **not yet proven on a watch** |
-| Green or yellow circle and ghosts on a worn screen | Optional correction for each pixel in the display composer, with a switch on the watch: [SCREEN.md](SCREEN.md) | Tested on an ARM emulator and with made-up photos. **The composer has not run on a watch** |
+| Green or yellow circle and ghosts on a worn screen | Optional correction for each pixel in the display composer, with a switch on the watch: [SCREEN.md](SCREEN.md) | Runs on one SM-R800 since 26 December 2026: about 6,800 frames in the first 7 minutes, none failed, no crash or restart. **How it looks on the real screen, and what it costs in battery, are not confirmed yet** |
 | Installer could write to a guessed partition | Rewritten checks, see below | Tested through its command line against a simulated watch |
 
 ## The installer
