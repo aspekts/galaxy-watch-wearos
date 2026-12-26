@@ -27,10 +27,40 @@ index 95a660d..e86b317 100644
      <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
      <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
 diff --git a/app/src/main/java/com/watchbridge/MainActivity.kt b/app/src/main/java/com/watchbridge/MainActivity.kt
-index 66dda7a..b18044e 100644
+index 66dda7a..2f40ce3 100644
 --- a/app/src/main/java/com/watchbridge/MainActivity.kt
 +++ b/app/src/main/java/com/watchbridge/MainActivity.kt
-@@ -184,11 +184,7 @@ class MainActivity : ComponentActivity() {
+@@ -30,6 +30,7 @@ import com.watchbridge.ui.screens.HealthScreen
+ import com.watchbridge.ui.screens.HomeScreen
+ import com.watchbridge.ui.screens.NowPlayingScreen
+ import com.watchbridge.ui.screens.OnboardingScreen
++import com.watchbridge.ui.screens.PairAgainScreen
+ import com.watchbridge.ui.screens.PairingScreen
+ import com.watchbridge.ui.screens.SettingsScreen
+ import com.watchbridge.ui.theme.WatchBridgeTheme
+@@ -118,9 +119,20 @@ class MainActivity : ComponentActivity() {
+                                 // Only a watch that never paired a phone goes to pairing
+                                 if (!reconnecting) navController.navigate("pairing")
+                             },
+-                            onTurnOnBluetooth = { turnOnBluetooth() }
++                            onTurnOnBluetooth = { turnOnBluetooth() },
++                            onPairAgain = { navController.navigate("pair-again") }
+                         )
+                     }
++                    composable("pair-again") {
++                        PairAgainScreen {
++                            PhoneSwitch.use(this@MainActivity, PhoneSwitch.Phone.IPHONE)
++                            startForegroundService(
++                                Intent(this@MainActivity, WatchBridgeService::class.java)
++                                    .setAction(WatchBridgeService.ACTION_PAIR_AGAIN)
++                            )
++                            navController.navigate("pairing") { popUpTo("home") }
++                        }
++                    }
+                     composable("pairing") {
+                         PairingScreen(
+                             onStartAdvertising = {
+@@ -184,11 +196,7 @@ class MainActivity : ComponentActivity() {
      }
  
      private fun requiredPermissions(): List<String> {
@@ -106,6 +136,95 @@ index 0000000..2525340
 +            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
 +            PackageManager.PERMISSION_GRANTED
 +}
+diff --git a/app/src/main/java/com/watchbridge/ble/BondManager.kt b/app/src/main/java/com/watchbridge/ble/BondManager.kt
+index d80f80b..046e897 100644
+--- a/app/src/main/java/com/watchbridge/ble/BondManager.kt
++++ b/app/src/main/java/com/watchbridge/ble/BondManager.kt
+@@ -25,6 +25,16 @@ class BondManager(private val context: Context) {
+         private const val TAG = "BondManager"
+         private const val PREFS_NAME = "watchbridge_bond"
+         private const val KEY_BONDED_ADDRESS = "bonded_address"
++
++        /**
++         * Whether a paired device is (a leftover of) the iPhone. One iPhone can be listed twice:
++         * under its fixed address and under the changing one it first connected with, which has no
++         * name. Headphones and the like aren't Bluetooth LE only, so they're never taken for it.
++         */
++        fun isPhoneEntry(
++            address: String, name: String?, isLeOnly: Boolean, savedAddress: String?, savedName: String?
++        ): Boolean = address == savedAddress ||
++            (isLeOnly && (name.isNullOrBlank() || name == savedName || name.contains("iPhone", ignoreCase = true)))
+     }
+ 
+     enum class BondState {
+@@ -134,6 +144,29 @@ class BondManager(private val context: Context) {
+         prefs.edit().putString(KEY_BONDED_ADDRESS, address).apply()
+     }
+ 
++    /**
++     * Forget the iPhone, to pair it from scratch. Needed when the two no longer agree on the
++     * pairing: the watch then keeps trying keys the iPhone refuses, and Wear OS offers no way
++     * to remove a Bluetooth LE phone.
++     */
++    @SuppressLint("MissingPermission")
++    fun forgetPhone() {
++        val saved = getSavedBondedAddress()
++        val bonded = bluetoothManager.adapter?.bondedDevices.orEmpty()
++        val savedName = bonded.find { it.address == saved }?.name
++        bonded.filter {
++            isPhoneEntry(it.address, it.name, it.type == BluetoothDevice.DEVICE_TYPE_LE, saved, savedName)
++        }.forEach { device ->
++            // Not in the public API, but it's what every Bluetooth settings screen uses
++            val removed = runCatching { device.javaClass.getMethod("removeBond").invoke(device) as Boolean }
++                .onFailure { Log.w(TAG, "Couldn't unpair ${device.address}", it) }
++                .getOrDefault(false)
++            Log.i(TAG, "Unpairing ${device.address}: $removed")
++        }
++        clearBondedDevice()
++        _bondState.value = BondState.NONE
++    }
++
+     private fun clearBondedDevice() {
+         prefs.edit().remove(KEY_BONDED_ADDRESS).apply()
+     }
+diff --git a/app/src/main/java/com/watchbridge/ble/ConnectionStateMachine.kt b/app/src/main/java/com/watchbridge/ble/ConnectionStateMachine.kt
+index 78d1ea0..04a7aa3 100644
+--- a/app/src/main/java/com/watchbridge/ble/ConnectionStateMachine.kt
++++ b/app/src/main/java/com/watchbridge/ble/ConnectionStateMachine.kt
+@@ -46,6 +46,9 @@ class ConnectionStateMachine(
+         /** Brief pause after tearing down a stale GATT handle before opening a fresh link. */
+         private const val FORCE_RECONNECT_SETTLE_MS = 350L
+ 
++        /** Unpairing ends the old link a moment later; advertising before that would be cut off. */
++        private const val UNPAIR_SETTLE_MS = 1_500L
++
+         /** Right after Bluetooth turns on, the paired-device list can take a moment to fill. */
+         private const val BONDED_LIST_RETRIES = 10
+         private const val BONDED_LIST_RETRY_MS = 500L
+@@ -336,6 +339,23 @@ class ConnectionStateMachine(
+         Log.i(TAG, "Started advertising for pairing")
+     }
+ 
++    /** Forget the paired iPhone and become visible to pair it from scratch. */
++    fun pairAgain(advertiser: BleAdvertiser) {
++        Log.i(TAG, "Pairing again: forgetting the iPhone first")
++        disconnect()
++        advertiser.stopAdvertising()
++        if (!bondManager.isBluetoothEnabled()) {
++            // Nothing can be unpaired now; pairing again works once Bluetooth is on
++            onBluetoothStateChanged(enabled = false)
++            return
++        }
++        bondManager.forgetPhone()
++        reconnectJob = scope.launch {
++            delay(UNPAIR_SETTLE_MS)
++            startAdvertisingForPairing(advertiser)
++        }
++    }
++
+     /**
+      * Stop advertising (user cancelled pairing).
+      */
 diff --git a/app/src/main/java/com/watchbridge/health/HealthRecorder.kt b/app/src/main/java/com/watchbridge/health/HealthRecorder.kt
 index 4e206d2..6013a12 100644
 --- a/app/src/main/java/com/watchbridge/health/HealthRecorder.kt
@@ -304,6 +423,30 @@ index 852d32a..5d02200 100644
              Log.w(TAG, "BLUETOOTH_CONNECT not granted, not starting the bridge")
              return
          }
+diff --git a/app/src/main/java/com/watchbridge/service/WatchBridgeService.kt b/app/src/main/java/com/watchbridge/service/WatchBridgeService.kt
+index 847e40d..34356e3 100644
+--- a/app/src/main/java/com/watchbridge/service/WatchBridgeService.kt
++++ b/app/src/main/java/com/watchbridge/service/WatchBridgeService.kt
+@@ -98,6 +98,7 @@ class WatchBridgeService : Service() {
+         const val ACTION_STOP = "com.watchbridge.service.STOP"
+         const val ACTION_CONNECT_BONDED = "com.watchbridge.service.CONNECT_BONDED"
+         const val ACTION_START_ADVERTISING = "com.watchbridge.service.START_ADVERTISING"
++        const val ACTION_PAIR_AGAIN = "com.watchbridge.service.PAIR_AGAIN"
+ 
+         var connectionManager: BleConnectionManager? = null
+             private set
+@@ -474,6 +475,11 @@ class WatchBridgeService : Service() {
+                     Log.e(TAG, "Cannot start advertising: advertiser=$adv, stateMachine=$sm")
+                 }
+             }
++            ACTION_PAIR_AGAIN -> {
++                val adv = advertiser
++                if (adv != null) stateMachine?.pairAgain(adv)
++                else Log.e(TAG, "Cannot pair again: no advertiser")
++            }
+             ACTION_STOP -> {
+                 stateMachine?.disconnect()
+                 advertiser?.close()
 diff --git a/app/src/main/java/com/watchbridge/tile/ReconnectActivity.kt b/app/src/main/java/com/watchbridge/tile/ReconnectActivity.kt
 index 927f9b1..f879438 100644
 --- a/app/src/main/java/com/watchbridge/tile/ReconnectActivity.kt
@@ -349,6 +492,118 @@ index 2c0871b..1e484ce 100644
  
          startForegroundService(
              Intent(this, WatchBridgeService::class.java)
+diff --git a/app/src/main/java/com/watchbridge/ui/screens/HomeScreen.kt b/app/src/main/java/com/watchbridge/ui/screens/HomeScreen.kt
+index 20c218b..d51f2ea 100644
+--- a/app/src/main/java/com/watchbridge/ui/screens/HomeScreen.kt
++++ b/app/src/main/java/com/watchbridge/ui/screens/HomeScreen.kt
+@@ -78,7 +78,8 @@ fun HomeScreen(
+     onNavigateToShare: () -> Unit,
+     onReconnect: () -> Unit,
+     onTurnOnBluetooth: () -> Unit,
+-    onNavigateTo: (String) -> Unit = {}
++    onNavigateTo: (String) -> Unit = {},
++    onPairAgain: () -> Unit = {}
+ ) {
+     val context = LocalContext.current
+     val hasHealthSensors = remember { com.watchbridge.phone.HealthSensors.isInstalled(context) }
+@@ -239,6 +240,10 @@ fun HomeScreen(
+             }
+         }
+         item { MediaCard(media, onNavigateToMedia) }
++        // Reconnecting can't help once the iPhone refuses the old pairing
++        if (!usingAndroid && state != State.READY && state != State.BLUETOOTH_OFF) item {
++            NavigationRow("Pair Again", R.drawable.ic_bluetooth, SystemColors.Blue, onClick = onPairAgain)
++        }
+         item { NavigationRow("Settings", R.drawable.ic_settings, SystemColors.Gray, onClick = onNavigateToSettings) }
+     }
+ }
+diff --git a/app/src/main/java/com/watchbridge/ui/screens/PairingScreen.kt b/app/src/main/java/com/watchbridge/ui/screens/PairingScreen.kt
+index 3c99e52..6766ead 100644
+--- a/app/src/main/java/com/watchbridge/ui/screens/PairingScreen.kt
++++ b/app/src/main/java/com/watchbridge/ui/screens/PairingScreen.kt
+@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
+ import android.bluetooth.BluetoothDevice
+ import android.bluetooth.BluetoothManager
+ import android.content.Context
++import android.os.Build
+ import androidx.compose.foundation.layout.padding
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.LaunchedEffect
+@@ -34,6 +35,20 @@ import com.watchbridge.ui.theme.SystemColors
+ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.MutableStateFlow
+ 
++/** For when the iPhone and the watch no longer accept each other's pairing. */
++@Composable
++fun PairAgainScreen(onPairAgain: () -> Unit) {
++    WatchList("Pair Again", SystemColors.Blue) {
++        item {
++            Footnote(
++                "First, on your iPhone: Settings → Bluetooth → ⓘ next to this watch → Forget This Device. " +
++                    "Then tap below. The watch forgets your iPhone, and you pair them again."
++            )
++        }
++        item { CapsuleButton("Pair Again", onClick = onPairAgain) }
++    }
++}
++
+ @SuppressLint("MissingPermission")
+ @Composable
+ fun PairingScreen(
+@@ -85,7 +100,12 @@ fun PairingScreen(
+                     Platter {
+                         Text("On Your iPhone", style = MaterialTheme.typography.title3)
+                         Text(
+-                            "1. Open Settings\n2. Tap Bluetooth\n3. Tap Galaxios",
++                            // Before Android 12 the watch can't make the iPhone list it in Settings
++                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                                "1. Open Settings\n2. Tap Bluetooth\n3. Tap Galaxios"
++                            } else {
++                                "1. Open nRF Connect\n2. Tap Scan\n3. Connect to Galaxios"
++                            },
+                             style = MaterialTheme.typography.body2, color = MaterialTheme.colors.onSurfaceVariant
+                         )
+                     }
+diff --git a/app/src/test/java/com/watchbridge/ble/BondManagerTest.kt b/app/src/test/java/com/watchbridge/ble/BondManagerTest.kt
+new file mode 100644
+index 0000000..f329353
+--- /dev/null
++++ b/app/src/test/java/com/watchbridge/ble/BondManagerTest.kt
+@@ -0,0 +1,34 @@
++package com.watchbridge.ble
++
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class BondManagerTest {
++    private val saved = "AA:AA:AA:AA:AA:01"
++    private val other = "AA:AA:AA:AA:AA:02"
++
++    private fun isPhone(address: String, name: String?, le: Boolean, savedAddress: String? = saved) =
++        BondManager.isPhoneEntry(address, name, le, savedAddress, "Sam's phone")
++
++    @Test
++    fun `the saved phone goes, whatever its type`() {
++        assertTrue(isPhone(saved, "Sam's phone", le = false))
++        assertTrue(isPhone(saved, null, le = true))
++    }
++
++    @Test
++    fun `leftovers of the same iPhone go too`() {
++        assertTrue(isPhone(other, null, le = true))
++        assertTrue(isPhone(other, "Sam's phone", le = true))
++        // Nothing saved any more, but Wear OS still holds the pairing
++        assertTrue(isPhone(other, "Someone's iPhone", le = true, savedAddress = null))
++    }
++
++    @Test
++    fun `headphones and other accessories stay paired`() {
++        assertFalse(isPhone(other, "Headphones", le = false))
++        assertFalse(isPhone(other, null, le = false))
++        assertFalse(isPhone(other, "Heart rate strap", le = true))
++    }
++}
 diff --git a/app/src/test/java/com/watchbridge/health/HealthProtocolTest.kt b/app/src/test/java/com/watchbridge/health/HealthProtocolTest.kt
 index 9afe3e0..48be494 100644
 --- a/app/src/test/java/com/watchbridge/health/HealthProtocolTest.kt

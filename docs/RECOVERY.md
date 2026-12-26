@@ -23,7 +23,7 @@ Do not flash until you have all of these:
 | Wear OS runs, you want the previous kernel back | Download mode, then `--mode update` with a package that holds only the earlier `dzImage`. `/data` stays |
 | Boots but misbehaves | Bottom button ~10 s, **Download (Wireless)**, flash v1.0 or stock |
 | Boot loop or black screen | The same. The boot menu comes from the bootloader and download mode from the recovery partition. Neither depends on Wear OS, and an `update` package never writes them |
-| Flash stopped half-way | Enter Download (Wireless), run the same command again |
+| Flash stopped half-way | Enter Download (Wireless), run the same command again. Seen once with an `update` package (the watch went quiet at 54 % of `user.img`): download mode still opened and the second run finished |
 | "Custom binary blocked by Reactivation Lock" | Flash stock, sign in on the watch, turn the lock off, start again. There is no other supported way |
 | **Download (Wireless) itself does not start** | Only wired flashing is left: [one owner's report](https://akersys.com/posts/unbrick-galaxy-watch-over-usb/) uses hidden USB contacts, a self-made connector and Odin. It does not name the SM-R800. Treat this as possibly permanent |
 
