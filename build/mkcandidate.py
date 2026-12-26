@@ -11,7 +11,7 @@ in the kernel build container.
 What changes, and nothing else:
   dzImage   the kernel; v1.0's device trees and signature block are kept byte for byte
   user.img  start.sh, android-helper.sh; new deep-sleep.sh; with --composer the display
-            composer (build/build_hwc.sh)
+            composer and with --sensors the sensor driver (build/build_hwc.sh)
   csc.img   inside vendor.img, what upstream main fixed after v1.0: vibration settings
             crash, call/media volume tables, PIN lock, leftover NFC declarations
 Every changed file is first compared with what v1.0 has. Anything unexpected stops it.
@@ -40,6 +40,8 @@ SCRIPTS_V1 = {
 }
 COMPOSER = "/r800dev/hwc/hwcomposer.r800.so"
 COMPOSER_V1 = "d514ee45c3e1d1661266d0dc8022fc415f616c1f79389020ef453b81bdfe339c"
+SENSORS = "/r800dev/hwc/sensors.r800.so"
+SENSORS_V1 = "ab640b82abf37597470d28ea00e361fff385273114b795e7a4343bd38142bbbe"
 VIB = "/lib/hw/android.hardware.vibrator@1.0-impl.so"
 # offset, v1.0 bytes, new bytes: as in build/mk_vendor_vib.sh (supportsAmplitudeControl
 # returns true, setAmplitude returns OK), so that Settings > Vibration does not crash
@@ -291,16 +293,20 @@ def build(args, work):
         open(empty, "w").close()
         user.put("/r800dev/android/NOPHONE", empty, like="/r800dev/android-helper.sh", mode=0o644)
         changes.append("user.img: android/NOPHONE, Wear OS's phone set-up is skipped")
-    if args.composer:
-        with open(args.composer, "rb") as f:
+    for new, path, v1, what in (
+            (args.composer, COMPOSER, COMPOSER_V1, "display composer with screen correction"),
+            (args.sensors, SENSORS, SENSORS_V1, "sensor driver with a wake-up heart-rate sensor")):
+        if not new:
+            continue
+        with open(new, "rb") as f:
             head = f.read(20)
         if head[:5] != b"\x7fELF\x01" or head[16:20] != b"\x03\0\x28\0":
-            raise Stop(f"{args.composer} is not a 32-bit ARM library")
-        have = digest(user.read(COMPOSER))
-        if have != COMPOSER_V1 and not args.unknown_base:
-            raise Stop(f"the display composer in the package is not v1.0's ({have}); its changes would be lost")
-        user.put(COMPOSER, args.composer)
-        changes.append(f"user.img: display composer with screen correction ({digest(args.composer)[:12]})")
+            raise Stop(f"{new} is not a 32-bit ARM library")
+        have = digest(user.read(path))
+        if have != v1 and not args.unknown_base:
+            raise Stop(f"{path} in the package is not v1.0's ({have}); its changes would be lost")
+        user.put(path, new)
+        changes.append(f"user.img: {what} ({digest(new)[:12]})")
     user.check()
     changes.append("user.img: start.sh, android-helper.sh, deep-sleep.sh")
 
@@ -348,6 +354,7 @@ def main():
     p.add_argument("--no-phone", action="store_true",
                    help="skip Wear OS's phone set-up, to use the watch without an Android phone")
     p.add_argument("--composer", help="hwcomposer.r800.so from build/build_hwc.sh, to replace v1.0's")
+    p.add_argument("--sensors", help="sensors.r800.so from build/build_hwc.sh, to replace v1.0's")
     p.add_argument("--only", action="append", choices=("kernel", "scripts", "update", "install"),
                    help="write only this package; may be repeated (default: kernel, update, install). "
                         "scripts is an update without the vendor image")
