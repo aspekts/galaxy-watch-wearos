@@ -182,9 +182,28 @@ def blue_detail(path, places, inside):
     ref = np.percentile(s[(inside > 0.99) & (RADIUS < 150)], 30)
     # the camera's curve is not known this far down: 0.68 is what the squares gave elsewhere
     d = np.clip(s / ref, 0.8, 8) ** (0.68 / GAMMA)
+    # near the rim its glow in the photo hides what the middle shows
+    away = cv2.distanceTransform((inside > 0.5).astype(np.uint8), cv2.DIST_L2, 5)
+    d = 1 + (d - 1) * np.clip((away - 10) / 8, 0, 1)
     print(f"blue detail: dots {err:.1f} photo pixels from where they were given; strongest part {np.percentile(d[inside > 0.99], 99):.1f} times "
           "the weakest, in the picture's scale")
     return d
+
+
+def middle(path):
+    """Where blue is gone, from a grey photo: 1 in the middle, 0 on the rim."""
+    lin = linear(cv2.imread(path, cv2.IMREAD_COLOR)[:, :, ::-1])
+    H, _, _ = find_dots(lin[:, :, 1], "grey")
+    s = [to_screen(lin[:, :, k], H) for k in range(3)]
+    s = [smooth(v - np.median(v[np.min(DOT, 0) < 3]), 0.7) for v in s]
+    # what the blue channel sees in the middle is mostly green light
+    b = np.maximum(s[2] - s[1] * np.median(s[2][MIDDLE] / s[1][MIDDLE]), 0)
+    b /= np.percentile(b[RING], 90)
+    shows = np.clip(b, 0, 1) ** (0.68 / GAMMA)         # 0.68: the camera's curve, as below
+    i = np.clip((1 - shows) / 0.75, 0, 1)
+    i[RADIUS < 140] = 1
+    pull = np.minimum(1, 175 / RADIUS)
+    return i[((yy - N / 2) * pull + N / 2).astype(int), ((xx - N / 2) * pull + N / 2).astype(int)]
 
 
 def main():
@@ -195,7 +214,7 @@ def main():
     p.add_argument("--dots", help="places of the four outer dots in the blue photo: \"x,y x,y x,y x,y\"")
     p.add_argument("--patch", default="165,5,-8,12", help="where blue is gone: size, offset right, offset down, soft edge")
     p.add_argument("-o", "--out", required=True, help="map for the app: assets/gains")
-    p.add_argument("--preview", help="picture: red, green and blue gain")
+    p.add_argument("--preview", help="picture: red, green and blue gain, and where blue is gone")
     a = p.parse_args()
     size, dx, dy, edge = map(float, a.patch.split(","))
     inside = np.clip((size + edge / 2 - np.hypot(xx - N / 2 - dx, yy - N / 2 - dy)) / max(edge, 1), 0, 1)
@@ -211,6 +230,8 @@ def main():
                 got[k].append(both[k])
         if not got[0] or not got[1]:
             p.error("red and green are needed, each from its own photo or from a grey one")
+        if a.grey:
+            inside = middle(a.grey[0])
         detail = blue_detail(a.blue, [tuple(int(v) for v in q.split(",")) for q in a.dots.split()], inside) if a.blue else 1
     except Unusable as e:
         print(f"[-] {e}", file=sys.stderr)
@@ -228,11 +249,12 @@ def main():
           f"{np.std(np.log(w)[seen], axis=0).max():.1%}, after {np.std(left[seen], axis=0).max():.1%} (by these photos)")
     out = np.full((N, N, 4), 255, np.uint8)
     out[:, :, :2] = np.clip(np.round(g * 256) - 1, 0, 255)
-    out[:, :, 2] = np.clip(np.round(inside * np.minimum(1, 1 / detail) * 256) - 1, 0, 255)
+    out[:, :, 2] = np.clip(np.round(np.minimum(1, 1 / detail) * np.ones((N, N)) * 256) - 1, 0, 255)
+    out[:, :, 3] = np.round(inside * 255)
     with open(a.out, "wb") as f:
         f.write(out.tobytes())
     if a.preview:
-        cv2.imwrite(a.preview, np.hstack([out[:, :, i] for i in range(3)]))
+        cv2.imwrite(a.preview, np.hstack([out[:, :, i] for i in range(4)]))
     return 0
 
 

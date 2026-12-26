@@ -12,7 +12,7 @@ public final class Correction {
     public static final int[] MAX = {100, 75, 100, 75, 100, 100, 180, 60, 60, 60};
     /** For one worn SM-R800, from photos: about a hundredth of its blue light is left in the
      *  middle, 12 % of the picture's scale. */
-    public static final int[] START = {100, 42, 12, 35, 90, 94, 165, 5, -8, 12};
+    public static final int[] START = {100, 26, 12, 62, 90, 94, 165, 5, -8, 12};
     public static final int HEAD = 16;
     public final int[] v = START.clone();
 
@@ -27,8 +27,9 @@ public final class Correction {
         return (int) Math.round(256 * Math.max(0, Math.min(1, t)));
     }
 
-    /** The composer's file. measured: R G B x for each pixel, blue 0 on the rim to 255 where
-     *  it gives all it has; or null. */
+    /** The composer's file. measured: four bytes for each pixel, or null: red gain, green gain,
+     *  blue gain against the weakest parts of the middle, and how much the pixel belongs to
+     *  the middle, where blue is worn. */
     public byte[] file(int w, int h, byte[] measured) {
         byte[] f = new byte[HEAD + w * h * 4];
         System.arraycopy("R8GAIN2\n".getBytes(), 0, f, 0, 8);
@@ -42,8 +43,14 @@ public final class Correction {
                 for (int k = 0; k < 2; k++)
                     f[o + k] = gain(measured != null ? ((measured[i + k] & 255) + 1) * v[BRIGHT] / 100
                         : (100 * in + v[ROUND + k] * (256 - in)) * v[BRIGHT] / 10000);
-                int b = measured != null ? (measured[i + 2] & 255) + 1 : in;
-                f[o + 2] = gain((100 * b + v[BLUE] * (256 - b)) / 100);
+                double most = v[BLUE] / 100.0, detail = 1;
+                if (measured != null) {
+                    in = (measured[i + 3] & 255) * 256 / 255;
+                    detail = ((measured[i + 2] & 255) + 1) / 256.0;
+                }
+                // what blue can show here, as a share of the rim; bring it to what the weakest can
+                double can = (1 - in / 256.0) + in / 256.0 * most / detail;
+                f[o + 2] = gain((int) Math.round(256 * Math.min(1, most / can)));
                 f[o + 3] = (byte) 255;
             }
         return f;

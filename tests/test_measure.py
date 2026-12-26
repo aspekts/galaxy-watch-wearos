@@ -68,18 +68,18 @@ class Measure(unittest.TestCase):
             if r.returncode:
                 return r, None, None
             g = np.fromfile(f"{d}/gains", np.uint8).reshape(360, 360, 4)
-        return r, light ** (1 / 2.2), (g[:, :, :3].astype(float) + 1) / 256
+        return r, light ** (1 / 2.2), (g.astype(float) + 1) / 256
 
     def test_evens_out_red_green_and_their_ghosts(self):
         r, w, g = self.run_it()
         self.assertIsNotNone(g, r.stderr)
         seen = m.RADIUS < 172
-        left = (w * g)[seen][:, :2]
+        left = (w[:, :, :2] * g[:, :, :2])[seen]
         print(r.stdout, f"true: uneven before {np.std(w[seen], axis=0)[:2].max():.3f}, after {np.std(left, axis=0).max():.3f}")
         self.assertLess(np.std(left, axis=0).max(), .02)
         self.assertLess(np.ptp(left.mean(0)), .02)
-        self.assertLess(g[180, 3, 2], .01)                 # no blue of its own on the rim
-        self.assertGreater(g[180, 180, 2], .99)
+        self.assertLess(g[180, 5, 3], .1)                  # the rim still has its blue
+        self.assertGreater(g[180, 180, 3], .99)
 
     def test_blue_detail(self):
         r, w, g = self.run_it(blue=True)
