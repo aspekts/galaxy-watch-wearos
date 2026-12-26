@@ -216,7 +216,7 @@ enum { H_ACCEL = 1, H_GYRO, H_PRESSURE, H_LIGHT, H_HR, H_GYRO_UNCAL, H_COUNT };
  * from 0 if sensorctl or sensord is restarted).
  */
 enum { H_WRIST_TILT = H_COUNT, H_OFFBODY, H_UNGAZE, H_STEP_DETECTOR, H_STEP_COUNTER,
-       H_STEP_COUNTER_WAKE, N_HANDLES };
+       H_STEP_COUNTER_WAKE, H_HR_WAKE, N_HANDLES };
 #define CTX_FIFO "/dev/r800_context"
 
 struct hub_sensor {
@@ -310,6 +310,14 @@ static const struct sensor_t sensor_list[] = {
 	  .minDelay = 0, .stringType = SENSOR_STRING_TYPE_STEP_COUNTER,
 	  .requiredPermission = SENSOR_PERMISSION_ACTIVITY_RECOGNITION,
 	  .maxDelay = 0, .flags = SENSOR_FLAG_ON_CHANGE_MODE | SENSOR_FLAG_WAKE_UP },
+	/* same heart rate as a wake-up sensor: Health Services takes no other
+	   (getDefaultSensor(21, true)), so workouts had no heart rate */
+	{ .name = "PPS960 Heart Rate (wake-up)", .vendor = "TI", .version = 1,
+	  .handle = H_HR_WAKE, .type = SENSOR_TYPE_HEART_RATE,
+	  .maxRange = 250.0f, .resolution = 1.0f, .power = 1.0f,
+	  .minDelay = 0, .stringType = SENSOR_STRING_TYPE_HEART_RATE,
+	  .requiredPermission = SENSOR_PERMISSION_BODY_SENSORS,
+	  .maxDelay = 1800000000, .flags = SENSOR_FLAG_ON_CHANGE_MODE | SENSOR_FLAG_WAKE_UP },
 };
 #define N_SENSORS ((int)(sizeof(sensor_list) / sizeof(sensor_list[0])))
 
@@ -341,6 +349,8 @@ static int ctx_len;
  * reading reported, the LED off again. No burst while the watch is off the
  * wrist. A faster client (Fit's manual reading, a workout: 1 s) makes it
  * continuous; sensorservice passes the fastest request down.
+ * Android has the sensor twice (H_HR and H_HR_WAKE); the faster request of the
+ * two counts. A slow one next to a fast one still gets one reading per period.
  * State under lock; hub[H_HR].enabled is the hub's HR bit, hr_active Android's.
  */
 #define HR_BG_MIN_NS (60LL * 1000000000)
@@ -350,8 +360,13 @@ static int ctx_len;
 /* The hub's HR algorithm reports once a second and gives nothing at all when
    asked for faster: Play Services' samples ask for "fastest" (0 -> 1 ms) */
 #define HR_HUB_PERIOD_NS 1000000000LL
-static int hr_active;          /* Android has the HR sensor enabled */
-static int64_t hr_req_ns;      /* requested sampling period, unclamped */
+static struct {
+	int handle, on;
+	int64_t req_ns;        /* requested sampling period, unclamped */
+	int64_t reported;      /* time of the last reading given to it */
+} hr_client[2] = { { .handle = H_HR }, { .handle = H_HR_WAKE } };
+static int hr_active;          /* Android has one of them enabled */
+static int64_t hr_req_ns;      /* the fastest request of the enabled ones */
 static int hr_bg;              /* burst mode */
 static int64_t hr_burst_start; /* 0: no burst running */
 static int64_t hr_next;        /* burst mode: next burst start */
@@ -437,11 +452,16 @@ static int valid(int handle)
 	return handle >= H_ACCEL && handle < N_HANDLES;
 }
 
+static int is_hr(int handle)
+{
+	return handle == H_HR || handle == H_HR_WAKE;
+}
+
 /* caller holds lock */
 static int is_enabled(int handle)
 {
-	if (handle == H_HR)
-		return hr_active; /* the hub's HR is off between bursts */
+	if (is_hr(handle)) /* the hub's HR is off between bursts */
+		return hr_client[handle == H_HR_WAKE].on;
 	return handle < H_COUNT ? hub[handle].enabled : ctx_enabled[handle];
 }
 
@@ -502,9 +522,21 @@ static void hr_burst_end(void)
 	hr_burst_start = 0;
 }
 
-/* caller holds lock: apply hr_active / hr_req_ns */
+/* caller holds lock: apply what the two clients ask for */
 static void hr_update(int64_t now)
 {
+	int was_active = hr_active;
+	int64_t was_req = hr_req_ns;
+	hr_active = 0;
+	for (int i = 0; i < 2; i++) {
+		if (!hr_client[i].on)
+			continue;
+		if (!hr_active || hr_client[i].req_ns < hr_req_ns)
+			hr_req_ns = hr_client[i].req_ns;
+		hr_active = 1;
+	}
+	if (hr_active == was_active && hr_req_ns == was_req)
+		return;
 	int bg = hr_active && hr_req_ns >= HR_BG_MIN_NS;
 	if (!bg && hr_burst_start) {
 		hr_wakelock(0);
@@ -559,6 +591,18 @@ static int dev_activate(struct sensors_poll_device_t *dev, int handle, int enabl
 	(void)dev;
 	if (!valid(handle))
 		return -EINVAL;
+	if (is_hr(handle)) {
+		int i = handle == H_HR_WAKE;
+		pthread_mutex_lock(&lock);
+		if (enabled && !hr_client[i].on)
+			hr_client[i].reported = 0;
+		hr_client[i].on = !!enabled;
+		hr_update(now_ns());
+		pthread_mutex_unlock(&lock);
+		wake_poll();
+		LOGI("activate %d = %d", handle, enabled);
+		return 0;
+	}
 	if (handle >= H_COUNT) {
 		pthread_mutex_lock(&lock);
 		ctx_enabled[handle] = !!enabled;
@@ -573,15 +617,6 @@ static int dev_activate(struct sensors_poll_device_t *dev, int handle, int enabl
 		pthread_mutex_unlock(&lock);
 		wake_poll();
 		LOGI("activate %d = %d (context)", handle, enabled);
-		return 0;
-	}
-	if (handle == H_HR) {
-		pthread_mutex_lock(&lock);
-		hr_active = !!enabled;
-		hr_update(now_ns());
-		pthread_mutex_unlock(&lock);
-		wake_poll();
-		LOGI("activate %d = %d", handle, enabled);
 		return 0;
 	}
 	pthread_mutex_lock(&lock);
@@ -599,29 +634,24 @@ static int dev_set_delay(struct sensors_poll_device_t *dev, int handle, int64_t 
 	(void)dev;
 	if (!valid(handle))
 		return -EINVAL;
+	if (is_hr(handle)) {
+		/* the hub's HR always runs at 1 s; slower requests mean bursts */
+		pthread_mutex_lock(&lock);
+		hr_client[handle == H_HR_WAKE].req_ns = ns;
+		hr_update(now_ns());
+		pthread_mutex_unlock(&lock);
+		wake_poll();
+		return 0;
+	}
 	if (handle >= H_COUNT)
 		return 0; /* event driven */
 	const struct sensor_t *s = &sensor_list[handle - 1];
-	int64_t req = ns;
 	if (s->minDelay > 0 && ns < (int64_t)s->minDelay * 1000)
 		ns = (int64_t)s->minDelay * 1000;
 	if (ns > (int64_t)s->maxDelay * 1000)
 		ns = (int64_t)s->maxDelay * 1000;
 	if (ns <= 0)
 		ns = 200000000; /* on-change sensors: 200 ms */
-	if (handle == H_HR) {
-		/* the hub's HR always runs at 1 s; slower requests mean bursts */
-		pthread_mutex_lock(&lock);
-		int changed = hr_req_ns != req;
-		hr_req_ns = req;
-		hub[handle].period_ns = HR_HUB_PERIOD_NS;
-		int r = hub[handle].enabled ? write_sysfs(hub[handle].delay_node, hub[handle].period_ns) : 0;
-		if (hr_active && changed)
-			hr_update(now_ns());
-		pthread_mutex_unlock(&lock);
-		wake_poll();
-		return r;
-	}
 	pthread_mutex_lock(&lock);
 	hub[handle].period_ns = ns;
 	int r = hub[handle].enabled ? write_sysfs(hub[handle].delay_node, ns) : 0;
@@ -797,6 +827,28 @@ static void step_drain(sensors_event_t *data, int count, int *n_out)
 	}
 }
 
+/* one heart-rate reading for each client that is due one; returns how many */
+static int hr_events(const sensors_event_t *ev, sensors_event_t *data, int room)
+{
+	int n = 0;
+	int64_t now = now_ns();
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < 2 && n < room; i++) {
+		/* a second early is on time: the hub's readings are a second apart */
+		int slow = hr_client[i].req_ns >= HR_BG_MIN_NS && !hr_bg;
+		if (!hr_client[i].on || (slow && hr_client[i].reported &&
+		    now - hr_client[i].reported < hr_client[i].req_ns - HR_HUB_PERIOD_NS))
+			continue;
+		if (slow && ev->heart_rate.bpm <= 0)
+			continue; /* a slow client gets readings, not "no contact" */
+		hr_client[i].reported = now;
+		data[n] = *ev;
+		data[n++].sensor = hr_client[i].handle;
+	}
+	pthread_mutex_unlock(&lock);
+	return n;
+}
+
 /* parse complete lines from the context FIFO into events */
 static void ctx_read(sensors_event_t *data, int count, int *n_out)
 {
@@ -961,8 +1013,13 @@ static int dev_poll(struct sensors_poll_device_t *dev, sensors_event_t *data, in
 							}
 						}
 						pthread_mutex_unlock(&lock);
-						if (on && make_event(s, &data[n_out]))
+						if (on && s->handle == H_HR) {
+							sensors_event_t ev;
+							if (make_event(s, &ev))
+								n_out += hr_events(&ev, &data[n_out], count - n_out);
+						} else if (on && make_event(s, &data[n_out])) {
 							n_out++;
+						}
 						memset(s->v, 0, sizeof(s->v));
 						memset(s->ts, 0, sizeof(s->ts));
 					}

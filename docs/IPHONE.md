@@ -5,6 +5,10 @@ with an iPhone through nRF Connect, stayed connected, and received an event from
 notification service. Not confirmed yet: a notification shown on the watch, music, calls,
 reconnecting by itself, and battery life.
 
+**26 December 2026:** the Galaxios iPhone app runs too, and records from the watch reach it.
+Seen so far: after an iPhone restart the watch had to be paired again, and the iPhone lists it
+as "Pixel Watch", because that is what this Wear OS build calls itself.
+
 Google's own app does not support iPhones. But every iPhone offers its notifications to
 paired Bluetooth accessories
 ([Apple's ANCS](https://developer.apple.com/library/archive/documentation/CoreBluetooth/Reference/AppleNotificationCenterServiceSpecification/Specification/Specification.html)),
@@ -21,7 +25,7 @@ notifications.
 | Incoming calls: see, answer, decline | Yes | Should work, but talk on the iPhone: call audio on this port is broken (#23) |
 | Replying to iMessages and texts | Yes, says its README (the way a car does), one person at a time | Unknown |
 | Internet through the iPhone | No | No. Use Wi-Fi, or the iPhone's hotspot |
-| Steps, heart rate, workouts in Apple Health | Yes, with a second app on the iPhone | Unknown. That app is signed for 7 days at a time with a free Apple ID |
+| Steps, heart rate, workouts in Apple Health | Yes, with a second app on the iPhone | Steps are recorded once you turn on Record Health (below). Heart rate: patched, to be confirmed on the wrist. No sleep: this watch's Health Services does not offer it. The iPhone app is signed for 7 days at a time with a free Apple ID |
 | Google account and Play Store on the watch | After a phone set-up | Unknown without one. Apps can be installed with `adb` |
 
 Other apps: Bridge needs
@@ -48,14 +52,20 @@ Galaxios fails.
    there, lacked one that does, and used a call that is missing (asking for the iPhone's
    notification service in the watch's Bluetooth broadcast). WatchBridge and WristLink, which
    say they support Wear OS 3, have the same three problems in their code. With the patch, the
-app builds, its 54 tests pass, and Google's checker finds no call that Android 11 lacks.
+   app builds, its 56 tests pass, and Google's checker finds no call that Android 11 lacks.
 
-Without that broadcast the iPhone does not list the watch in Settings. So the first
-connection comes from a Bluetooth app on the iPhone, after which the watch asks to pair. That
-step is the least certain one. In its favour:
-[Galaxios's own guide](https://github.com/sherifrahim/galaxios/blob/main/SETUP.md) suggests it
-when the iPhone does not list the watch, and [another project](https://github.com/unitenist/watchbridge)
-pairs without the broadcast.
+   Without that broadcast the iPhone does not list the watch in Settings. So the first
+   connection comes from a Bluetooth app on the iPhone, after which the watch asks to pair. That
+   step is the least certain one. In its favour:
+   [Galaxios's own guide](https://github.com/sherifrahim/galaxios/blob/main/SETUP.md) suggests it
+   when the iPhone does not list the watch, and [another project](https://github.com/unitenist/watchbridge)
+   pairs without the broadcast.
+3. **Health Services refuses this watch's heart-rate sensor.** It wants one that can wake the
+   watch, and the port has only an ordinary one ("Failed to get default sensor for type 21").
+   With the patch, on Android 11 the app reads that sensor itself, once in 10 minutes. The
+   sensor driver then lights it for under a minute each time, and not at all off the wrist.
+   Heart rate during workouts still comes from Health Services, so it needs the driver change
+   in `src/hal/sensors_r800.c` (a wake-up copy of the sensor), which is not in a package yet.
 
 ## Steps
 
@@ -85,7 +95,9 @@ pairs without the broadcast.
    app's hint to look in Settings > Bluetooth: that needs Android 12.
 6. In Settings > Bluetooth, tap the (i) next to the watch and turn on **Share System
    Notifications**. nRF Connect can go.
-7. Do not install Galaxios updates from the watch: they need Android 12.
+7. For health data, turn on **Galaxios > Health > Record Health** on the watch. It is off at
+   first, and nothing is recorded until then.
+8. Do not install Galaxios updates from the watch: they need Android 12.
 
 ## Pass or fail
 

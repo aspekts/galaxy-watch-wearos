@@ -106,6 +106,176 @@ index 0000000..2525340
 +            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
 +            PackageManager.PERMISSION_GRANTED
 +}
+diff --git a/app/src/main/java/com/watchbridge/health/HealthRecorder.kt b/app/src/main/java/com/watchbridge/health/HealthRecorder.kt
+index 4e206d2..6013a12 100644
+--- a/app/src/main/java/com/watchbridge/health/HealthRecorder.kt
++++ b/app/src/main/java/com/watchbridge/health/HealthRecorder.kt
+@@ -53,6 +53,19 @@ object HealthRecorder {
+         prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply()
+     }
+ 
++    /** Drawing the tile and the watch face anew costs battery. */
++    private const val GLANCES_EVERY_MS = 5 * 60_000L
++    private var glancesAt = -GLANCES_EVERY_MS
++
++    @Synchronized
++    fun refreshGlances(context: Context) {
++        val now = SystemClock.elapsedRealtime()
++        if (now - glancesAt < GLANCES_EVERY_MS) return
++        glancesAt = now
++        ActivityTileService.requestUpdate(context)
++        Complications.updateHealth(context)
++    }
++
+     fun isGranted(context: Context, permission: String): Boolean =
+         ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+ 
+@@ -61,6 +74,8 @@ object HealthRecorder {
+      * this runs every time the bridge starts.
+      */
+     suspend fun apply(context: Context) {
++        val ownHeartRate = HeartRateSampler.isNeeded(context)
++        HeartRateSampler.apply(context)
+         try {
+             val client = HealthServices.getClient(context).passiveMonitoringClient
+             if (!isEnabled(context)) {
+@@ -80,7 +95,7 @@ object HealthRecorder {
+                 if (activity) {
+                     addAll(listOf(DataType.STEPS, DataType.DISTANCE, DataType.FLOORS, DataType.CALORIES))
+                 }
+-                if (heart) add(DataType.HEART_RATE_BPM)
++                if (heart && !ownHeartRate) add(DataType.HEART_RATE_BPM)
+             }.intersect(supported)
+             val sleep = activity &&
+                 UserActivityState.USER_ACTIVITY_ASLEEP in capabilities.supportedUserActivityStates
+@@ -114,18 +129,6 @@ class PassiveHealthService : PassiveListenerService() {
+         private const val TAG = "PassiveHealthService"
+         private const val KEY_ASLEEP_SINCE = "asleep_since"
+         private const val MIN_SLEEP_S = 10 * 60L
+-
+-        /** Drawing the tile and the watch face anew costs battery. */
+-        private const val GLANCES_EVERY_MS = 5 * 60_000L
+-        private var glancesAt = -GLANCES_EVERY_MS
+-    }
+-
+-    private fun refreshGlances() {
+-        val now = SystemClock.elapsedRealtime()
+-        if (now - glancesAt < GLANCES_EVERY_MS) return
+-        glancesAt = now
+-        ActivityTileService.requestUpdate(this)
+-        Complications.updateHealth(this)
+     }
+ 
+     override fun onNewDataPointsReceived(dataPoints: DataPointContainer) {
+@@ -153,7 +156,7 @@ class PassiveHealthService : PassiveListenerService() {
+         val kept = HealthThinning.mergeIntervals(intervals) +
+             HealthThinning.spaceHeartRates(heartRates, store.newestStart(HealthType.HEART_RATE))
+         store.add(kept)
+-        refreshGlances()
++        HealthRecorder.refreshGlances(this)
+         Log.i(TAG, "Received ${intervals.size} intervals, ${heartRates.size} heart rates; kept ${kept.size}")
+ 
+         heartRates.maxByOrNull { it.start }?.let { HealthGattServer.instance?.sendHeartRate(it) }
+diff --git a/app/src/main/java/com/watchbridge/health/HeartRateSampler.kt b/app/src/main/java/com/watchbridge/health/HeartRateSampler.kt
+new file mode 100644
+index 0000000..477a27f
+--- /dev/null
++++ b/app/src/main/java/com/watchbridge/health/HeartRateSampler.kt
+@@ -0,0 +1,94 @@
++package com.watchbridge.health
++
++import android.Manifest
++import android.content.Context
++import android.hardware.Sensor
++import android.hardware.SensorEvent
++import android.hardware.SensorEventListener
++import android.hardware.SensorManager
++import android.os.Build
++import android.os.Handler
++import android.os.HandlerThread
++import android.os.SystemClock
++import android.util.Log
++
++/**
++ * Heart rate on Android 11, straight from the sensor. Health Services only takes a heart-rate
++ * sensor that can wake the watch, which the SM-R800 port doesn't have, so it never reports one.
++ *
++ * Asking for a reading every ten minutes matters: the port's sensor driver then lights the sensor
++ * for well under a minute each time, and not at all off the wrist. Faster than once a minute and
++ * the light would stay on all day.
++ */
++object HeartRateSampler {
++
++    private const val TAG = "HeartRateSampler"
++    private const val PERIOD_US = 600_000_000
++    private val PLAUSIBLE = 30f..230f
++
++    private var manager: SensorManager? = null
++    private var thread: HandlerThread? = null
++    private var listener: SensorEventListener? = null
++
++    private fun sensor(context: Context): Sensor? =
++        context.getSystemService(SensorManager::class.java).getDefaultSensor(Sensor.TYPE_HEART_RATE, false)
++
++    /** Whether heart rate comes from here instead of from Health Services. */
++    fun isNeeded(context: Context): Boolean =
++        Build.VERSION.SDK_INT < Build.VERSION_CODES.S && sensor(context) != null
++
++    /** Starts or stops, to match the setting. Safe to call again. */
++    @Synchronized
++    fun apply(context: Context) {
++        val wanted = isNeeded(context) && HealthRecorder.isEnabled(context) &&
++            HealthRecorder.isGranted(context, Manifest.permission.BODY_SENSORS)
++        if (wanted == (listener != null)) return
++        if (!wanted) {
++            manager?.unregisterListener(listener)
++            thread?.quitSafely()
++            manager = null
++            thread = null
++            listener = null
++            Log.i(TAG, "Stopped")
++            return
++        }
++        val app = context.applicationContext
++        val heart = sensor(app) ?: return
++        val sensors = app.getSystemService(SensorManager::class.java)
++        val worker = HandlerThread(TAG).apply { start() }
++        val receiver = object : SensorEventListener {
++            override fun onSensorChanged(event: SensorEvent) {
++                val boot = System.currentTimeMillis() - SystemClock.elapsedRealtime()
++                record(event.values[0], event.timestamp, boot)?.let { keep(app, it) }
++            }
++
++            override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) = Unit
++        }
++        if (!sensors.registerListener(receiver, heart, PERIOD_US, Handler(worker.looper))) {
++            worker.quitSafely()
++            Log.w(TAG, "The heart-rate sensor refused")
++            return
++        }
++        manager = sensors
++        thread = worker
++        listener = receiver
++        Log.i(TAG, "One reading every ${PERIOD_US / 60_000_000} minutes")
++    }
++
++    /** A reading as a record, or null if it isn't a heart rate (0 means no contact). */
++    fun record(bpm: Float, sinceBootNs: Long, bootMs: Long): HealthRecord? {
++        if (bpm !in PLAUSIBLE) return null
++        val time = (bootMs + sinceBootNs / 1_000_000) / 1000
++        return HealthRecord(HealthType.HEART_RATE, time, time, bpm.toDouble())
++    }
++
++    private fun keep(context: Context, reading: HealthRecord) {
++        if (!HealthRecorder.isEnabled(context)) return
++        val store = HealthStore.get(context)
++        val kept = HealthThinning.spaceHeartRates(listOf(reading), store.newestStart(HealthType.HEART_RATE))
++        store.add(kept)
++        Log.i(TAG, "Received a reading; kept ${kept.size}")
++        if (kept.isNotEmpty()) HealthRecorder.refreshGlances(context)
++        HealthGattServer.instance?.sendHeartRate(reading)
++    }
++}
 diff --git a/app/src/main/java/com/watchbridge/phone/VoiceMemo.kt b/app/src/main/java/com/watchbridge/phone/VoiceMemo.kt
 index 6afc163..e913fbb 100644
 --- a/app/src/main/java/com/watchbridge/phone/VoiceMemo.kt
@@ -179,6 +349,32 @@ index 2c0871b..1e484ce 100644
  
          startForegroundService(
              Intent(this, WatchBridgeService::class.java)
+diff --git a/app/src/test/java/com/watchbridge/health/HealthProtocolTest.kt b/app/src/test/java/com/watchbridge/health/HealthProtocolTest.kt
+index 9afe3e0..48be494 100644
+--- a/app/src/test/java/com/watchbridge/health/HealthProtocolTest.kt
++++ b/app/src/test/java/com/watchbridge/health/HealthProtocolTest.kt
+@@ -103,4 +103,21 @@ class HealthProtocolTest {
+         val samples = (100L..260L step 10).map { HealthRecord(HealthType.HEART_RATE, it, it, 70.0) }
+         assertEquals(listOf(150L, 210L), HealthThinning.spaceHeartRates(samples, 90).map { it.start })
+     }
++
++    @Test
++    fun aSensorReadingBecomesARecordAtTheTimeItWasMeasured() {
++        // Started at 1,000,000 s; measured 90.5 s later
++        val record = HeartRateSampler.record(72f, 90_500_000_000L, 1_000_000_000L)!!
++        assertEquals(HealthType.HEART_RATE, record.type)
++        assertEquals(1_000_090L, record.start)
++        assertEquals(record.start, record.end)
++        assertEquals(72.0, record.value, 0.0)
++    }
++
++    @Test
++    fun noContactAndNonsenseAreNotHeartRates() {
++        for (bpm in listOf(0f, -1f, 12f, 255f, Float.NaN)) {
++            assertNull(HeartRateSampler.record(bpm, 0L, 0L))
++        }
++    }
+ }
 diff --git a/install-watch.ps1 b/install-watch.ps1
 index 29ef508..e00851d 100644
 --- a/install-watch.ps1
