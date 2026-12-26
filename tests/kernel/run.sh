@@ -12,6 +12,8 @@ build() { sed '/^#include </d' $F > driver.c; ${CC:-cc} -w $1 -I. -o t "$R/tests
 build; if ./t > /dev/null; then echo "test does not detect the unpatched driver"; exit 1; fi
 git apply "$P/patches/0004-bluetooth-block-sicd-while-on.patch"
 build -DHAVE_PARAM; ./t
+git apply --include=$F "$P/patches/0007-bluetooth-sicd-between-transfers.patch"
+build "-DHAVE_PARAM -DBETWEEN"; ./t
 
 # The kernel's name must be one that payload/deep-sleep.sh accepts, and v1.0's not.
 name() { sed -n 's/^echo //p' scripts/setlocalversion; }

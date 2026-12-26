@@ -1,0 +1,230 @@
+bluetooth: allow SICD between Bluetooth transfers
+
+0004 keeps the SoC out of SICD for as long as Bluetooth is on. On one SM-R800 with
+0004 the idle watch then drew 40 to 50 mA (8 %/h, always-on clock and Wi-Fi on); with
+v1.0, without 0004, another owner reported 2.4 %/h. How much of that is SICD has not
+been measured on the same watch.
+
+The crashes 0004 prevents are command timeouts. The serial driver raises RTS before
+SICD, so the chip keeps its data; what is missing is a wakeup, so a reply can wait
+longer than the 2 s that Android allows. Therefore: busy from every byte on uart5
+until 1 s after it, and for 8 ms every 500 ms besides, so that data the chip sends by
+itself is late by half a second at most. A busy link behaves as with 0004.
+
+Runtime: /sys/module/r800_bt_power/parameters/hold_ms (0 = as 0004) and poll_ms.
+
+Status: compiles, host-tested (tests/kernel); not yet run on a watch.
+Apply after 0004.
+
+diff --git a/drivers/misc/r800-bt-power.c b/drivers/misc/r800-bt-power.c
+index a0a4b99..a94a5e5 100644
+--- a/drivers/misc/r800-bt-power.c
++++ b/drivers/misc/r800-bt-power.c
+@@ -8,25 +8,31 @@
+  *   gpios[2] = HOST_WAKE (gpa1-2, chip -> AP, unused while the AP never sleeps)
+  * The Android Broadcom vendor library powers the chip through rfkill.
+  *
+- * While the chip is on it also counts as a busy block for SICD, the SoC's
+- * system-idle state ("bluetooth" in the device tree's idle-ip list; Samsung's
+- * driver does the same around each transfer). SICD stops uart5, and the chip
+- * cannot wake it: BT_WAKE is held high, so it never waits for the AP, and
+- * HOST_WAKE is not wired up. HCI replies that arrive in SICD can be lost, and
+- * Android then aborts its Bluetooth process on the command timeout.
++ * SICD, the SoC's system-idle state, stops uart5. The serial driver first tells
++ * the chip to hold its data (RTS), but nothing then wakes the SoC for it:
++ * HOST_WAKE is not wired up. An HCI reply waits until something else does, and
++ * Android aborts its Bluetooth process when that takes over 2 s. So the chip
++ * counts as a busy block for SICD ("bluetooth" in the device tree's idle-ip
++ * list; Samsung's driver does the same around each transfer):
++ *   - from every byte sent or received until hold_ms after it: replies come;
++ *   - after that for R800_BT_LISTEN_MS every poll_ms, for what the chip has to
++ *     say by itself: the SoC wakes, RTS lets the data in, and it is activity.
+  *
+- * /sys/module/r800_bt_power/parameters/block_sicd: Y = as above (default),
+- * N = old behaviour, for comparing the two on a watch. Takes effect at once.
++ * In /sys/module/r800_bt_power/parameters:
++ *   block_sicd  Y = as above, N = never busy (as v1.0). Takes effect at once.
++ *   hold_ms     0 = busy for as long as the chip is on.
++ *   poll_ms     0 = don't look for data. Both count from the next change.
+  */
+ #include <linux/delay.h>
+ #include <linux/gpio.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+-#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_gpio.h>
+ #include <linux/platform_device.h>
+ #include <linux/rfkill.h>
++#include <linux/spinlock.h>
++#include <linux/timer.h>
+ #include <soc/samsung/exynos-cpupm.h>
+ 
+ struct r800_bt {
+@@ -34,36 +40,90 @@ struct r800_bt {
+ 	struct rfkill *rfk;
+ };
+ 
++/* Long enough for the first bytes to raise the receive interrupt. */
++#define R800_BT_LISTEN_MS	8
++
+ /* There is one Bluetooth chip, and its idle-ip entry cannot be unregistered. */
+-static DEFINE_MUTEX(r800_bt_idle_lock);
++static DEFINE_SPINLOCK(r800_bt_idle_lock);	/* taken in the uart's interrupt */
+ static int r800_bt_idle_ip = -1;
+ static bool r800_bt_on;
++static bool r800_bt_busy;	/* transfer or listening: the timer ends it */
+ static bool block_sicd = true;
++static uint hold_ms = 1000;
++static uint poll_ms = 500;
++module_param(hold_ms, uint, 0644);
++MODULE_PARM_DESC(hold_ms, "no SICD until this long after a transfer; 0: while on");
++module_param(poll_ms, uint, 0644);
++MODULE_PARM_DESC(poll_ms, "look for data from the chip this often in SICD; 0: never");
++
++static void r800_bt_timer_fn(struct timer_list *unused);
++static DEFINE_TIMER(r800_bt_timer, r800_bt_timer_fn);
+ 
+ static void r800_bt_update_idle(void)
+ {
+ 	lockdep_assert_held(&r800_bt_idle_lock);
+ 	/* second argument: 0 = busy (no SICD), 1 = idle; index -1 is ignored */
+-	exynos_update_ip_idle_status(r800_bt_idle_ip, !(r800_bt_on && block_sicd));
++	exynos_update_ip_idle_status(r800_bt_idle_ip,
++				     !(r800_bt_on && block_sicd && r800_bt_busy));
++}
++
++static void r800_bt_set_busy(bool busy, unsigned int ms)
++{
++	lockdep_assert_held(&r800_bt_idle_lock);
++	r800_bt_busy = busy;
++	if (ms)
++		mod_timer(&r800_bt_timer, jiffies + msecs_to_jiffies(ms));
++	else
++		del_timer(&r800_bt_timer);
++	r800_bt_update_idle();
++}
++
++/* The serial driver calls this for every transfer on uart5, in any context. */
++void r800_bt_activity(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&r800_bt_idle_lock, flags);
++	if (r800_bt_on)
++		r800_bt_set_busy(true, READ_ONCE(hold_ms));
++	spin_unlock_irqrestore(&r800_bt_idle_lock, flags);
++}
++
++static void r800_bt_timer_fn(struct timer_list *unused)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&r800_bt_idle_lock, flags);
++	/* pending again: there was a transfer while this waited for the lock */
++	if (r800_bt_on && !timer_pending(&r800_bt_timer)) {
++		if (r800_bt_busy)
++			r800_bt_set_busy(false, READ_ONCE(poll_ms));
++		else
++			r800_bt_set_busy(true, R800_BT_LISTEN_MS);
++	}
++	spin_unlock_irqrestore(&r800_bt_idle_lock, flags);
+ }
+ 
+ static void r800_bt_set_on(bool on)
+ {
+-	mutex_lock(&r800_bt_idle_lock);
++	unsigned long flags;
++
++	spin_lock_irqsave(&r800_bt_idle_lock, flags);
+ 	r800_bt_on = on;
+-	r800_bt_update_idle();
+-	mutex_unlock(&r800_bt_idle_lock);
++	r800_bt_set_busy(on, on ? READ_ONCE(hold_ms) : 0);
++	spin_unlock_irqrestore(&r800_bt_idle_lock, flags);
+ }
+ 
+ static int r800_bt_block_sicd_set(const char *val, const struct kernel_param *kp)
+ {
++	unsigned long flags;
+ 	int ret;
+ 
+-	mutex_lock(&r800_bt_idle_lock);
++	spin_lock_irqsave(&r800_bt_idle_lock, flags);
+ 	ret = param_set_bool(val, kp);
+ 	if (!ret)
+ 		r800_bt_update_idle();
+-	mutex_unlock(&r800_bt_idle_lock);
++	spin_unlock_irqrestore(&r800_bt_idle_lock, flags);
+ 	return ret;
+ }
+ 
+@@ -72,7 +132,7 @@ static const struct kernel_param_ops r800_bt_block_sicd_ops = {
+ 	.get = param_get_bool,
+ };
+ module_param_cb(block_sicd, &r800_bt_block_sicd_ops, &block_sicd, 0644);
+-MODULE_PARM_DESC(block_sicd, "keep the SoC out of SICD while Bluetooth is on");
++MODULE_PARM_DESC(block_sicd, "keep the SoC out of SICD around Bluetooth transfers");
+ 
+ static int r800_bt_set_block(void *data, bool blocked)
+ {
+@@ -122,11 +182,9 @@ static int r800_bt_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	/* Registering marks the entry busy; the chip is off until rfkill says so. */
+-	mutex_lock(&r800_bt_idle_lock);
+ 	if (r800_bt_idle_ip < 0)
+ 		r800_bt_idle_ip = exynos_get_idle_ip_index("bluetooth");
+-	r800_bt_update_idle();
+-	mutex_unlock(&r800_bt_idle_lock);
++	r800_bt_set_on(false);
+ 
+ 	bt->rfk = rfkill_alloc("bcm43012", &pdev->dev, RFKILL_TYPE_BLUETOOTH,
+ 			       &r800_bt_ops, bt);
+@@ -150,6 +208,7 @@ static int r800_bt_remove(struct platform_device *pdev)
+ 	rfkill_unregister(bt->rfk);
+ 	rfkill_destroy(bt->rfk);
+ 	r800_bt_set_on(false);
++	del_timer_sync(&r800_bt_timer);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/tty/serial/samsung.c b/drivers/tty/serial/samsung.c
+index 056d25c..34ab677 100644
+--- a/drivers/tty/serial/samsung.c
++++ b/drivers/tty/serial/samsung.c
+@@ -108,6 +108,14 @@ static void dbg(const char *fmt, ...)
+ 
+ /* UINTP bits this driver never services */
+ #define S3C64XX_UINTP_UNHANDLED	(S3C64XX_UINTM_ERR_MSK | S3C64XX_UINTM_MODEM_MSK)
++
++/* SM-R800: transfers with the Bluetooth chip, on uart5, keep the SoC out of SICD */
++#define R800_BT_UART_LINE	5
++#ifdef CONFIG_RFKILL
++extern void r800_bt_activity(void);	/* drivers/misc/r800-bt-power.c */
++#else
++static inline void r800_bt_activity(void) { }
++#endif
+ /* macros to change one thing to another */
+ 
+ #define tx_enabled(port) ((port)->unused[0])
+@@ -509,6 +517,9 @@ static void s3c24xx_serial_start_tx(struct uart_port *port)
+ {
+ 	struct s3c24xx_uart_port *ourport = to_ourport(port);
+ 
++	if (port->line == R800_BT_UART_LINE)
++		r800_bt_activity();
++
+ 	if (!tx_enabled(port)) {
+ 		if (port->flags & UPF_CONS_FLOW)
+ 			s3c24xx_serial_rx_disable(port);
+@@ -822,6 +833,9 @@ static irqreturn_t s3c64xx_serial_handle_irq(int irq, void *id)
+ 	irqreturn_t ret = IRQ_HANDLED;
+ 	u32 pend;
+ 
++	if (port->line == R800_BT_UART_LINE)
++		r800_bt_activity();
++
+ #ifdef CONFIG_PM_DEVFREQ
+ 	if ((ourport->mif_qos_val || ourport->cpu_qos_val)
+ 					&& ourport->qos_timeout)

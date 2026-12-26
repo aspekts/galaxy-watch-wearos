@@ -1,4 +1,4 @@
-Name this kernel 4.19.279-wearos-r800s1
+Name this kernel 4.19.279-wearos-r800s2
 
 r800-wearos.patch makes every build "-wearos", so a running watch could not tell
 which fixes it has. payload/deep-sleep.sh needs to know: with v1.0's kernel (no
@@ -11,5 +11,5 @@ diff --git a/scripts/setlocalversion b/scripts/setlocalversion
 @@ -1,3 +1,3 @@
  #!/bin/sh
 -echo -wearos
-+echo -wearos-r800s1
++echo -wearos-r800s2
  exit 0

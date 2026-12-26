@@ -21,6 +21,30 @@ static void exynos_update_ip_idle_status(int i, int idle) { if (i < 0 || i >= nr
 #define mutex_lock(x) do { if ((*(x))++) abort(); } while (0)
 #define mutex_unlock(x) do { if (--(*(x))) abort(); } while (0)
 #define lockdep_assert_held(x) do { if (!*(x)) abort(); } while (0)
+#define DEFINE_SPINLOCK(x) int x
+#define spin_lock_irqsave(x, f) do { (void)(f); if ((*(x))++) abort(); } while (0)
+#define spin_unlock_irqrestore(x, f) do { (void)(f); if (--(*(x))) abort(); } while (0)
+#define READ_ONCE(x) (x)
+#define module_param(n, t, m)
+typedef unsigned int uint;
+/* one timer and a clock of 4 ms jiffies, as in r800.config */
+struct timer_list { void (*fn)(struct timer_list *); unsigned long at; bool on; };
+static unsigned long jiffies = 1000; static struct timer_list *timer;
+#define DEFINE_TIMER(x, f) struct timer_list x = { f }
+#define msecs_to_jiffies(ms) (((ms) + 3) / 4)
+static int mod_timer(struct timer_list *t, unsigned long at) { timer = t; t->at = at; t->on = true; return 0; }
+static int del_timer(struct timer_list *t) { t->on = false; return 0; }
+#define del_timer_sync del_timer
+#define timer_pending(t) ((t)->on)
+/* let time pass; returns for how many ms SICD was allowed */
+static int pass(int ms) {
+	int idle = 0;
+	for (; ms > 0; ms -= 4) {
+		jiffies++; idle += sicd_allowed() ? 4 : 0;
+		if (timer && timer->on && timer->at <= jiffies) { timer->on = false; timer->fn(timer); }
+	}
+	return idle;
+}
 #define pr_info(...) (void)0
 #define dev_info(...) (void)0
 #define dev_err(...) (void)0
@@ -76,7 +100,28 @@ int main(void)
 	CHECK(param_ops->set("x", &param) == -EINVAL); CHECK(sicd_allowed());
 	CHECK(param_ops->set("Y", &param) == 0); CHECK(!sicd_allowed());
 #endif
+#ifdef BETWEEN
+	int t;
+	CHECK(pass(996) == 0);						/* the chip starts: replies may come */
+	t = pass(60000); CHECK(t > 58000 && t < 59500);			/* quiet: SICD, but for 8 ms every 500 ms */
+	r800_bt_activity(); CHECK(!sicd_allowed());			/* a byte: busy at once ... */
+	for (int i = 0; i < 100; i++) { CHECK(pass(900) == 0); r800_bt_activity(); }	/* ... and while they keep coming */
+	CHECK(pass(996) == 0); t = pass(1000); CHECK(t > 900 && t < 1000);	/* until 1 s after the last */
+	pass(500); while (sicd_allowed()) pass(4);			/* data found while listening: a full second again */
+	r800_bt_activity(); CHECK(pass(996) == 0);
+	poll_ms = 0; pass(2000); CHECK(pass(60000) == 60000 && !timer->on);	/* no listening */
+	r800_bt_activity(); CHECK(pass(996) == 0); poll_ms = 500;
+	timer->on = false; r800_bt_activity(); timer->fn(timer);	/* timer lost the race with a transfer */
+	CHECK(!sicd_allowed() && timer->on);
+	hold_ms = 0; r800_bt_activity(); CHECK(pass(60000) == 0);	/* as patch 0004 */
+	hold_ms = 1000; r800_bt_activity(); pass(1200); CHECK(sicd_allowed());
+	CHECK(param_ops->set("N", &param) == 0); r800_bt_activity(); CHECK(sicd_allowed());
+	CHECK(param_ops->set("Y", &param) == 0); CHECK(!sicd_allowed());
+#endif
 	rfk.ops->set_block(rfk.data, true); CHECK(sicd_allowed()); CHECK(!gpio[1] && !gpio[2]);
+#ifdef BETWEEN
+	r800_bt_activity(); CHECK(sicd_allowed()); CHECK(pass(5000) == 5000 && !timer->on);	/* off is off */
+#endif
 	rfk.ops->set_block(rfk.data, true); CHECK(sicd_allowed());
 	rfk.ops->set_block(rfk.data, false); the_driver->remove(&pd); CHECK(sicd_allowed());
 	printf("%s\n", fails ? "bt idle-ip: FAILED" : "bt idle-ip: ok");

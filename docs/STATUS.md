@@ -19,7 +19,8 @@ so flashing v1.0 gives you none of it.
 | Problem | Change | Evidence |
 |---|---|---|
 | Watch hangs in deep sleep with Bluetooth on (#3) | uart5 interrupt fix, upstream #10, merged after v1.0 | Field-tested for days by its author |
-| Bluetooth process crashes, link drops (#12, #32) | Kernel patch 0004: no SICD (system-idle state) while Bluetooth is on | Cause inferred from source and from a field trial with SICD off (no crash in 5 h 47 min and 9 h 38 min; first crash 52 s after turning it back on). **The patch itself: compiled and host-tested only.** It costs some idle power while Bluetooth is on; nobody has measured how much |
+| Bluetooth process crashes, link drops (#12, #32) | Kernel patch 0004: no SICD (system-idle state) while Bluetooth is on | Cause inferred from source and from a field trial with SICD off (no crash in 5 h 47 min and 9 h 38 min; first crash 52 s after turning it back on). **On one SM-R800: no crash in its first night (9 h).** It is suspected of a high idle drain, next row |
+| Idle drain of about 8 %/h, 40 to 50 mA (26 December 2026, one SM-R800 with 0004, one night and one hour of measuring) | Patch 0007: SICD allowed again between Bluetooth transfers. The always-on clock is only about 5 mA of it | v1.0, without 0004, idled at 2.4 %/h for another owner. 0007 is compiled and host-tested, **not yet run on a watch** |
 | Bluetooth switches itself off when idle (#12) | Setting `user_absent_radios_off_for_small_battery_enabled` = 0, once | Field-tested by an SM-R800 owner. Both long runs without a crash had it, so its share is unknown |
 | Always-on display aborts suspend; log flood | Upstream PR #33 (includes #26) | Field-tested by its author |
 | Wi-Fi scan retry every 2 s keeps the watch awake; no CPU/GPU temperature limits | Upstream PR #18; patch 0005 lets the watch sleep when a scan is skipped | #18 field-tested by its author; 0005 compiled only |
@@ -52,7 +53,8 @@ The partition table is the same on the SM-R810, so only your eyes can confirm th
 | Google Play Services crash loop about NFC (#32) | v1.0 already hides the NFC features and it still loops. It starts on Bluetooth changes, so fewer Bluetooth crashes may mean fewer loops. Not fixed |
 | Always-on clock runs a minute late (#27) | Needs a patched `services.jar` from Google's image. [EmotionChipMissing's AOD clock tool](https://github.com/EmotionChipMissing/sm-r800-wearos-tools) builds one and ran it on a watch. Left out here, to add later on its own |
 | No voice in calls (#23) | v1.0's volumes were 0, which is fixed. The reporter still had no voice after that; the route goes through the audio DSP and needs a watch to debug |
-| Health apps (#21), NFC payments (#25) | Missing apps or drivers; not attempted |
+| Health apps (#21) | Health Services wants a heart-rate sensor that can wake the watch. `src/hal/sensors_r800.c` now offers one (tested on a PC only). Not tried with Samsung or Google health apps |
+| NFC payments (#25) | Missing drivers; not attempted |
 | Late notifications in deep sleep | The Bluetooth chip's wake line is not wired up in the kernel. One reason deep sleep is off by default |
 | Factory reset from settings (#16) | Does not clear `/data`. Reinstall instead |
 
