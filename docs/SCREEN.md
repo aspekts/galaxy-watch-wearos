@@ -20,28 +20,39 @@ for that wears the blue faster.
 - Screenshots do not show the correction. With v1.0's composer the app only shows a preview.
 - It works only without DECON overlays, which are off by default (`android/OVERLAY`).
 
+## When blue is nearly gone
+
+On the first watch measured, red and green in the middle are at 90 % and more of the rim's
+(in the picture's scale), blue at about 12 %: roughly 1 % of its light. The photos allow
+0.5 to 5 %. Bright white cannot come back. The composer then does this (`screenfix.h`):
+
+- Blue is raised to full power as far as needed, so dark and middle tones come out close to
+  right; the rim is held to what the middle can show, so that no circle is left.
+- Where blue is not enough, the white part of a colour turns warm instead of yellow-green.
+  Pure reds, greens and yellows stay.
+- Blue things get some red and green, so that they stay visible.
+
+The app's last page sets it: brightness, warm white, blue left, show blue.
+
 ## Measuring
 
-1. Screen Test, swipe left: red. Photograph it from straight above, screen as wide as the
-   photo, exposure locked and low: no glow, no white. Tap: green, blue. Same again.
-2. `python tools/screentest/measure.py red.jpg green.jpg [blue.jpg] -o tools/screentest/assets/gains`
-   lines the photos up, takes off what the glass reflects, refuses overexposed ones and writes the map.
+1. Screen Test, swipe left: red, then tap for green, blue, grey. Photograph from straight
+   above, with the room light on, exposure locked and low: the colour looks dull, nothing
+   glows. For blue, expose for the middle instead; the rim may glow.
+2. `python tools/screentest/measure.py --red r.jpg --green g.jpg --grey w.jpg --blue b.jpg
+   --dots "x,y x,y x,y x,y" -o tools/screentest/assets/gains` lines the photos up, takes off
+   reflections and the camera's stripes, refuses overexposed ones and writes the map.
 3. `tools/screentest/build.sh` packs the map into the app; install that. Without a map the
-   app uses a round patch with its own settings (last page).
+   app uses a round patch.
 
-Leave the blue photo out when blue is as good as gone in the middle. On the first watch
-measured it was: roughly 1 % of its light, estimated from photos that differ in exposure.
-White cannot come back then. The rim gives up its blue too, red and green are evened out,
-and "All green" (last page of the app) sets how warm the one remaining tone looks.
-
-The outermost ring counts as unworn and gives the white. If it is worn too, the result is
-even but not neutral. Maps belong to one watch and are not in git.
+The outermost ring counts as unworn. Maps belong to one watch and are not in git.
 
 ## Evidence
 
 The composer's code runs in `tests/hal/run.sh` on an ARM emulator with a made-up screen:
 output equals the preview, failures end in the plain picture. `tests/test_measure.py`
-evens out a made-up worn screen from 10 % spread to 1 %. **On a watch: the app runs and
+evens out a made-up worn screen. On the real one, a photo left out of the map shows the
+same ghosts (correlation 0.47, strength 1.25 times the map's), so they fade but do not vanish. **On a watch: the app runs and
 shows the preview. The new composer has not run on one**, so its speed and its effect on
 the battery are not known. Every frame costs one more copy; a still picture costs nothing.
 

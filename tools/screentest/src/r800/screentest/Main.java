@@ -25,7 +25,7 @@ import java.util.Arrays;
  *  file files/gains of this app. With another one this app only shows a preview.
  *  Tap or swipe left: next page. Top button: leave. */
 public final class Main extends Activity {
-    private static final int SWITCH = 0, RED = 1, GREY = 4, ADJUST = 5, PAGES = 6;
+    private static final int SWITCH = 0, RED = 1, GREY = 4, PICTURE = 5, ADJUST = 6, PAGES = 7;
     /** Plain colours below full power: a camera must not overexpose them. */
     private static final int LEVEL = 80;
     private final Correction fix = new Correction();
@@ -37,7 +37,7 @@ public final class Main extends Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = getPreferences(MODE_PRIVATE);
-        for (int i = 0; i < fix.v.length; i++) fix.v[i] = prefs.getInt("x" + i, fix.v[i]);
+        for (int i = 0; i < fix.v.length; i++) fix.v[i] = prefs.getInt("y" + i, fix.v[i]);
         on = prefs.getBoolean("on", true);
         wholeWatch = "ready".equals(property("debug.r800.screenfix"));
         measured = asset("gains");
@@ -76,7 +76,7 @@ public final class Main extends Activity {
     }
 
     private byte[] gains(int w, int h) {
-        return measured != null && measured.length == w * h * 4 ? fix.gains(measured) : fix.gains(w, h);
+        return fix.file(w, h, measured != null && measured.length == w * h * 4 ? measured : null);
     }
 
     /** Tell the composer. It looks at the file with every frame, so draw one afterwards. */
@@ -86,7 +86,6 @@ public final class Main extends Activity {
         if (!use) { f.delete(); return; }
         if (w == 0) return;
         try (FileOutputStream o = new FileOutputStream(t)) {
-            o.write("R8GAIN1\n".getBytes());
             o.write(gains(w, h));
         } catch (IOException e) {
             Log.e("r800screentest", "gains", e);
@@ -101,13 +100,13 @@ public final class Main extends Activity {
 
     private void save() {
         SharedPreferences.Editor e = prefs.edit().putBoolean("on", on);
-        for (int i = 0; i < fix.v.length; i++) e.putInt("x" + i, fix.v[i]);
+        for (int i = 0; i < fix.v.length; i++) e.putInt("y" + i, fix.v[i]);
         e.apply();
         Log.i("r800screentest", "on " + on + " values " + Arrays.toString(fix.v));
     }
 
     private final class Screen extends View {
-        int page, setting = Correction.ALL + 1;
+        int page, setting = Correction.WARM;
         private boolean held;
         private float left;
         private Bitmap bmp;
@@ -122,10 +121,11 @@ public final class Main extends Activity {
                 @Override public boolean onDown(MotionEvent e) { left = 0; return true; }
                 @Override public boolean onSingleTapUp(MotionEvent e) {
                     if (page == SWITCH) on = !on;
-                    else if (page != ADJUST) page++;
+                    else if (page < PICTURE) page++;
+                    else if (page == PICTURE) return true;
                     else {
-                        int first = measured != null ? Correction.ALL : 0, n = Correction.NAMES.length - first;
-                        setting = first + (setting - first + (e.getX() < getWidth() / 2f ? n - 1 : 1)) % n;
+                        int n = measured != null ? Correction.ROUND : Correction.NAMES.length;
+                        setting = (setting + (e.getX() < getWidth() / 2f ? n - 1 : 1)) % n;
                     }
                     save();
                     changed();
@@ -145,7 +145,7 @@ public final class Main extends Activity {
                     return true;
                 }
                 @Override public void onLongPress(MotionEvent e) {
-                    if (page == SWITCH || page == ADJUST) { held = true; changed(); }
+                    if (!plain()) { held = true; changed(); }
                 }
             });
         }
@@ -213,9 +213,11 @@ public final class Main extends Activity {
                 text(c, 6, .55f, use ? "ON" : "OFF");
                 text(c, 24, .64f, wholeWatch ? "tap: on/off   hold: compare" : "preview: only in this app");
                 text(c, 24, .78f, "swipe left: photos");
+            } else if (page == PICTURE) {
+                picture(c, w, h);
             } else {
                 text(c, 14, .42f, Correction.NAMES[setting]);
-                text(c, 7, .57f, use ? fix.v[setting] + (setting < 6 || setting >= Correction.ALL ? "%" : "") : "OFF");
+                text(c, 7, .57f, use ? fix.v[setting] + (setting < 6 ? "%" : "") : "OFF");
                 text(c, 24, .64f, "tap a side: setting   drag up/down: value");
                 text(c, 24, .76f, "hold: compare without");
             }
@@ -225,6 +227,27 @@ public final class Main extends Activity {
                 bmp.setPixels(px, 0, w, 0, 0, w, h);
             }
             canvas.drawBitmap(bmp, 0, 0, null);
+        }
+
+        /** Things a watch shows: greys, colours, a dark face. */
+        private void picture(Canvas c, int w, int h) {
+            int[] col = {0xffea4335, 0xfffbbc04, 0xff34a853, 0xff4285f4, 0xffa142f4, 0xff24c1e0};
+            c.drawColor(Color.BLACK);
+            for (int i = 0; i < 12; i++) {
+                paint.setColor(Color.rgb(i * 23, i * 23, i * 23));
+                c.drawRect(w * (.14f + i * .06f), h * .3f, w * (.2f + i * .06f), h * .4f, paint);
+            }
+            for (int i = 0; i < 6; i++) {
+                paint.setColor(col[i]);
+                c.drawCircle(w * (.2f + i * .12f), h * .5f, w * .05f, paint);
+            }
+            paint.setColor(0xff303134);
+            c.drawRoundRect(w * .14f, h * .59f, w * .86f, h * .77f, h * .09f, h * .09f, paint);
+            paint.setColor(Color.WHITE);
+            text(c, 7, .24f, "10:09");
+            text(c, 16, .7f, "Notification");
+            paint.setColor(0xff8ab4f8);
+            text(c, 16, .86f, "Blue text");
         }
 
         private void text(Canvas c, float size, float y, String s) {

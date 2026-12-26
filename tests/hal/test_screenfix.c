@@ -136,7 +136,7 @@ static void frame(struct r800_hwc *h)
 	if (f.c.retireFenceFd >= 0) close(f.c.retireFenceFd);
 }
 
-static uint8_t gains[8 + W * H * 4];
+static uint8_t gains[16 + W * H * 4];
 static void put_gains(size_t n)
 {
 	int fd = open("gains.new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -144,15 +144,29 @@ static void put_gains(size_t n)
 	close(fd);
 	assert(!rename("gains.new", SF_FILE));
 }
+static int max(int a, int b) { return a > b ? a : b; }
+/* the settings, written the way Correction.java has them */
+static void model(int *c)
+{
+	int boost = max(gains[8], 16), warm = gains[9], lift = gains[10], b = c[2];
+	int miss = b - 255 * 16 / boost;
+	miss = max(0, miss < c[0] ? miss : c[0]);
+	c[1] = max(c[1] - ((miss * warm + 128) >> 8), (b * (lift * 5 / 8) + 128) >> 8);
+	c[0] = max(c[0], (b * lift + 128) >> 8);
+	c[2] = (b * boost + 8) >> 4;
+	if (c[2] > 255) c[2] = 255;
+}
 static void expect(int corrected)
 {
 	for (int y = 0; y < H; y++)
 		for (int x = 0; x < W; x++) {
 			const uint8_t *i = (uint8_t *)&target->mem[y * STRIDE + x], *o = (uint8_t *)&shown[y][x];
-			const uint8_t *g = gains + 8 + (y * W + x) * 4;
+			const uint8_t *g = gains + 16 + (y * W + x) * 4;
+			int c[4] = { i[0], i[1], i[2], i[3] };
+			if (corrected) model(c);
 			for (int k = 0; k < 4; k++) {
-				int gg = g[k] < SF_MIN ? SF_MIN : g[k];
-				int want = corrected && k < 3 ? (i[k] * (gg + 1) + 128) >> 8 : i[k];
+				int gg = k < 2 && g[k] < SF_MIN ? SF_MIN : g[k];
+				int want = corrected && k < 3 ? (c[k] * (gg + 1) + 128) >> 8 : c[k];
 				if (o[k] != want) {
 					printf("pixel %d,%d colour %d: %d instead of %d\n", x, y, k, o[k], want);
 					exit(1);
@@ -177,8 +191,8 @@ int main(void)
 	srand(1);
 	for (n = 0; n < STRIDE * H; n++) target->mem[n] = (uint32_t)rand() * 2654435761u;
 	for (n = 0; n < (int)sizeof(gains); n++) gains[n] = (uint8_t)(rand() >> 7);
-	gains[8] = 255; gains[9] = 0;
-	memcpy(gains, "R8GAIN1\n", 8);
+	gains[16] = 255; gains[17] = 0; gains[18] = 0;
+	memcpy(gains, "R8GAIN2\n", 8); gains[8] = 16; gains[9] = gains[10] = 0;
 
 	frame(h); expect(0); assert(shown_buf == target && !allocs);
 	puts("ok   no file: the frame itself is shown, nothing allocated");
@@ -190,7 +204,12 @@ int main(void)
 	puts("ok   file: every pixel as in the app's preview, no file descriptor left over");
 	{ char v[92]; t_get(SF_STARTS, v); assert(!strcmp(v, "0")); }
 
-	gains[8 + 4 * 5000] ^= 0x40; put_gains(sizeof(gains)); frame(h); expect(1);
+	for (int i = 0; i < 6; i++) {
+		static const uint8_t t[6][3] = { {112, 110, 90}, {16, 192, 0}, {255, 0, 255}, {17, 1, 1}, {100, 192, 255}, {0, 60, 40} };
+		memcpy(gains + 8, t[i], 3); put_gains(sizeof(gains)); frame(h); expect(1);
+	}
+	puts("ok   weak blue: boost, warm white and lift as in the app's preview");
+	gains[16 + 4 * 5000] ^= 0x40; put_gains(sizeof(gains)); frame(h); expect(1);
 	puts("ok   changed file: used with the next frame");
 	unlink(SF_FILE); frame(h); expect(0); assert(shown_buf == target);
 	puts("ok   file gone: off with the next frame");
