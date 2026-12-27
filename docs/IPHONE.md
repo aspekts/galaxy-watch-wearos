@@ -9,12 +9,25 @@ reconnecting by itself, and battery life.
 Seen so far: after an iPhone restart the watch had to be paired again, and the iPhone lists it
 as "Pixel Watch", because that is what this Wear OS build calls itself.
 
-**A restart of the watch can break the pairing.** Seen after two updates, one with the older
-kernel (r800s1) and one with r800s2: the iPhone connects, the watch loses one of its two
-entries for it within seconds, and every later attempt fails. The cause is not known. Wear OS
-has no way to remove the entry that is left, so the patch adds **Pair Again** to the Galaxios
-home screen, shown while the iPhone is not connected. Forget the watch on the iPhone first. The
-button is built and host-tested, **not yet used on a watch**.
+**A lost connection can break the pairing.** Seen after restarts of the watch (kernels r800s1
+and r800s2), after the watch's Bluetooth was switched off and on, and after an ordinary drop.
+The Bluetooth logs show two faults, both only when the *watch* starts the connection:
+
+- The iPhone uses a changing address. The controller refuses the entry it needs to recognise it
+  (`Add_ResolvingList` status 0x17), so the watch calls the iPhone's fixed address and never
+  finds it: 376 attempts in 3 hours on 27 December, which also cost battery.
+- When it does get through, the iPhone answers the watch's encryption request with 0x06 (key
+  missing), and Android then deletes the pairing. Why the iPhone refuses is not known.
+
+Every connection the *iPhone* started was encrypted without trouble. So on Android 11 the patch
+no longer calls the iPhone. The watch stays visible, once a second after the first 2 minutes, and
+the Galaxios app on the iPhone connects. After an iPhone restart, open that app once. This is
+built and its unit tests pass, but **it has not run on a watch**, and it is not proven that the
+iPhone reconnects with the old key.
+
+If the pairing is broken anyway, **Pair Again** on the Galaxios home screen removes the leftover
+on the watch, which Wear OS has no way to do. Forget the watch on the iPhone first. Used three
+times on a watch so far; each time the pairing after it worked.
 
 Google's own app does not support iPhones. But every iPhone offers its notifications to
 paired Bluetooth accessories

@@ -101,6 +101,39 @@ index e39241d..a834724 100644
              .build()
  
          // Scan response: device name
+diff --git a/app/src/main/java/com/watchbridge/ble/BleConnectionManager.kt b/app/src/main/java/com/watchbridge/ble/BleConnectionManager.kt
+index 219b117..af90d7c 100644
+--- a/app/src/main/java/com/watchbridge/ble/BleConnectionManager.kt
++++ b/app/src/main/java/com/watchbridge/ble/BleConnectionManager.kt
+@@ -763,6 +763,28 @@ class BleConnectionManager(
+             .enqueue()
+     }
+ 
++    /**
++     * Use the link the iPhone has just made. One try: were the link gone again, another one
++     * would mean calling the iPhone, which [ConnectionStateMachine.phoneCallsUs] forbids.
++     */
++    @MainThread
++    fun connectOverOpenLink(device: BluetoothDevice, onFailed: () -> Unit = {}) {
++        val generation = ++connectGeneration
++        cancelQueue()
++        _connectionState.value = ConnectionState.CONNECTING
++        Log.i(TAG, "Using the iPhone's own link from ${device.address}...")
++        connect(device)
++            .timeout(20000)      // Includes finding the services and subscribing
++            .useAutoConnect(false)
++            .fail { _, status ->
++                if (generation != connectGeneration) return@fail
++                Log.e(TAG, "Couldn't use the iPhone's link, status: $status")
++                _connectionState.value = ConnectionState.DISCONNECTED
++                onFailed()
++            }
++            .enqueue()
++    }
++
+     /**
+      * Connect to a device that has already connected to our GATT server (incoming connection).
+      * Uses autoConnect since the device is already in range at the link layer.
 diff --git a/app/src/main/java/com/watchbridge/ble/BluetoothPermissions.kt b/app/src/main/java/com/watchbridge/ble/BluetoothPermissions.kt
 new file mode 100644
 index 0000000..2525340
@@ -137,10 +170,18 @@ index 0000000..2525340
 +            PackageManager.PERMISSION_GRANTED
 +}
 diff --git a/app/src/main/java/com/watchbridge/ble/BondManager.kt b/app/src/main/java/com/watchbridge/ble/BondManager.kt
-index d80f80b..046e897 100644
+index d80f80b..a519e4c 100644
 --- a/app/src/main/java/com/watchbridge/ble/BondManager.kt
 +++ b/app/src/main/java/com/watchbridge/ble/BondManager.kt
-@@ -25,6 +25,16 @@ class BondManager(private val context: Context) {
+@@ -3,6 +3,7 @@ package com.watchbridge.ble
+ import android.annotation.SuppressLint
+ import android.bluetooth.BluetoothDevice
+ import android.bluetooth.BluetoothManager
++import android.bluetooth.BluetoothProfile
+ import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.Intent
+@@ -25,6 +26,16 @@ class BondManager(private val context: Context) {
          private const val TAG = "BondManager"
          private const val PREFS_NAME = "watchbridge_bond"
          private const val KEY_BONDED_ADDRESS = "bonded_address"
@@ -157,10 +198,33 @@ index d80f80b..046e897 100644
      }
  
      enum class BondState {
-@@ -134,6 +144,29 @@ class BondManager(private val context: Context) {
+@@ -65,7 +76,10 @@ class BondManager(private val context: Context) {
+                     _bondState.value = BondState.NONE
+                     if (prevState == BluetoothDevice.BOND_BONDING) {
+                         Log.w(TAG, "Bonding failed for ${device.address}")
+-                    } else if (prevState == BluetoothDevice.BOND_BONDED && isBluetoothEnabled()) {
++                    } else if (prevState == BluetoothDevice.BOND_BONDED && isBluetoothEnabled() &&
++                        // Another accessory, or the iPhone's other entry: not our phone
++                        device.address == getSavedBondedAddress()
++                    ) {
+                         // Only a real unpair: turning Bluetooth off must not make us forget the phone
+                         Log.w(TAG, "Bond lost for ${device.address}")
+                         clearBondedDevice()
+@@ -134,6 +148,40 @@ class BondManager(private val context: Context) {
          prefs.edit().putString(KEY_BONDED_ADDRESS, address).apply()
      }
  
++    /** The paired iPhone, if it has a Bluetooth LE link to the watch right now, whoever made it. */
++    @SuppressLint("MissingPermission")
++    fun connectedPhone(): BluetoothDevice? {
++        if (!isBluetoothEnabled()) return null
++        val saved = getSavedBondedAddress()
++        val savedName = bluetoothManager.adapter?.bondedDevices.orEmpty().find { it.address == saved }?.name
++        return runCatching { bluetoothManager.getConnectedDevices(BluetoothProfile.GATT) }.getOrNull().orEmpty()
++            .filter { it.bondState == BluetoothDevice.BOND_BONDED }
++            .find { isPhoneEntry(it.address, it.name, it.type == BluetoothDevice.DEVICE_TYPE_LE, saved, savedName) }
++    }
++
 +    /**
 +     * Forget the iPhone, to pair it from scratch. Needed when the two no longer agree on the
 +     * pairing: the watch then keeps trying keys the iPhone refuses, and Wear OS offers no way
@@ -188,20 +252,152 @@ index d80f80b..046e897 100644
          prefs.edit().remove(KEY_BONDED_ADDRESS).apply()
      }
 diff --git a/app/src/main/java/com/watchbridge/ble/ConnectionStateMachine.kt b/app/src/main/java/com/watchbridge/ble/ConnectionStateMachine.kt
-index 78d1ea0..04a7aa3 100644
+index 78d1ea0..0a08ff3 100644
 --- a/app/src/main/java/com/watchbridge/ble/ConnectionStateMachine.kt
 +++ b/app/src/main/java/com/watchbridge/ble/ConnectionStateMachine.kt
-@@ -46,6 +46,9 @@ class ConnectionStateMachine(
+@@ -2,6 +2,8 @@ package com.watchbridge.ble
+ 
+ import android.annotation.SuppressLint
+ import android.bluetooth.BluetoothDevice
++import android.os.Build
++import android.os.SystemClock
+ import android.util.Log
+ import androidx.annotation.MainThread
+ import kotlinx.coroutines.CoroutineScope
+@@ -31,7 +33,14 @@ import kotlin.math.min
+ @MainThread
+ class ConnectionStateMachine(
+     private val connectionManager: BleConnectionManager,
+-    private val bondManager: BondManager
++    private val bondManager: BondManager,
++    /**
++     * The iPhone makes every connection and the watch only waits, visible. On the SM-R800's
++     * Android 11 a call from the watch does harm: it can't recognise the iPhone's changing
++     * address, and when it does get through, the iPhone refuses the key and Android then
++     * throws the pairing away.
++     */
++    private val phoneCallsUs: Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+ ) {
+ 
+     companion object {
+@@ -46,6 +55,12 @@ class ConnectionStateMachine(
          /** Brief pause after tearing down a stale GATT handle before opening a fresh link. */
          private const val FORCE_RECONNECT_SETTLE_MS = 350L
  
++        /** How often waiting for the iPhone starts over. */
++        private const val VISIBLE_AGAIN_MS = 10 * 60_000L
++
 +        /** Unpairing ends the old link a moment later; advertising before that would be cut off. */
 +        private const val UNPAIR_SETTLE_MS = 1_500L
 +
          /** Right after Bluetooth turns on, the paired-device list can take a moment to fill. */
          private const val BONDED_LIST_RETRIES = 10
          private const val BONDED_LIST_RETRY_MS = 500L
-@@ -336,6 +339,23 @@ class ConnectionStateMachine(
+@@ -79,6 +94,7 @@ class ConnectionStateMachine(
+     private var reconnectAttempt = 0
+     private var currentBackoffMs = INITIAL_BACKOFF_MS
+     private var lastConnectedTimestamp = 0L
++    private var visibleSinceMs = 0L
+     private var autoReconnectEnabled = true
+     private var targetDevice: BluetoothDevice? = null
+ 
+@@ -87,6 +103,8 @@ class ConnectionStateMachine(
+     var onDisconnected: (() -> Unit)? = null
+     /** Called on a hard reconnect recovery to refresh the watch's GATT server and wake the iPhone. */
+     var onForceRefreshServer: (() -> Unit)? = null
++    /** Become visible, so the iPhone can connect; true when that should go quickly. */
++    var onWaitForPhone: ((quick: Boolean) -> Unit)? = null
+ 
+     /**
+      * Start monitoring the connection manager's state.
+@@ -102,9 +120,10 @@ class ConnectionStateMachine(
+ 
+     /**
+      * Initiate connection to a device. Stores target for auto-reconnect.
++     * [linkIsUp]: this very device has just connected to the watch.
+      */
+     @SuppressLint("MissingPermission")
+-    fun connectTo(device: BluetoothDevice) {
++    fun connectTo(device: BluetoothDevice, linkIsUp: Boolean = false) {
+         if (_state.value == State.READY || _state.value == State.CONNECTED) {
+             Log.d(TAG, "Already connected, ignoring connect request")
+             return
+@@ -119,6 +138,17 @@ class ConnectionStateMachine(
+         reconnectAttempt = 0
+         currentBackoffMs = INITIAL_BACKOFF_MS
+         reconnectJob?.cancel()
++        if (phoneCallsUs) {
++            val here = if (linkIsUp) device else bondManager.connectedPhone()
++            if (here == null) {
++                waitForPhone(quick = true)
++            } else {
++                targetDevice = here
++                _state.value = State.CONNECTING
++                connectionManager.connectOverOpenLink(here, onFailed = ::onConnectAttemptFailed)
++            }
++            return
++        }
+         _state.value = State.CONNECTING
+         connectionManager.connectToDevice(device, onFailed = ::onConnectAttemptFailed)
+         Log.i(TAG, "Connecting to ${device.name ?: device.address}")
+@@ -162,6 +192,18 @@ class ConnectionStateMachine(
+         return true
+     }
+ 
++    /** Stop any call to the iPhone, also one Android still has pending, and wait to be called. */
++    private fun waitForPhone(quick: Boolean) {
++        reconnectJob?.cancel()
++        reconnectAttempt = 0
++        currentBackoffMs = INITIAL_BACKOFF_MS
++        _state.value = State.WAITING_FOR_PHONE
++        connectionManager.disconnectDevice()
++        visibleSinceMs = SystemClock.elapsedRealtime()
++        Log.i(TAG, "Waiting for the iPhone to connect")
++        onWaitForPhone?.invoke(quick)
++    }
++
+     /**
+      * Connect straight to the paired phone. If it isn't in the paired-device list yet (just
+      * after Bluetooth turned on), wait for it briefly instead of declaring it unpaired.
+@@ -258,6 +300,28 @@ class ConnectionStateMachine(
+             stuckState != State.FAILED
+         ) return
+         if (!bondManager.hasPairedPhone()) return
++        if (phoneCallsUs) {
++            // Its link is up but unused: use it. Else there's nothing to retry, only to stay
++            // visible, which a stranger's connection may have ended
++            val here = bondManager.connectedPhone()
++            if (here != null && stuckState == State.CONNECTED) {
++                // Setting up got stuck halfway: let go of the link first
++                connectionManager.disconnectDevice()
++                _state.value = State.RECONNECTING
++                reconnectJob?.cancel()
++                reconnectJob = scope.launch {
++                    delay(FORCE_RECONNECT_SETTLE_MS)
++                    connectTo(here)
++                }
++            } else if (here != null) {
++                connectTo(here, linkIsUp = true)
++            } else if (stuckState != State.WAITING_FOR_PHONE ||
++                SystemClock.elapsedRealtime() - visibleSinceMs >= VISIBLE_AGAIN_MS
++            ) {
++                waitForPhone(quick = false)
++            }
++            return
++        }
+         forceReconnect("watchdog from $stuckState")
+     }
+ 
+@@ -287,7 +351,7 @@ class ConnectionStateMachine(
+             connectionManager.disconnectDevice()
+             _state.value = State.DISCONNECTED
+         }
+-        connectTo(device)
++        connectTo(device, linkIsUp = true)
+     }
+ 
+     private fun forceReconnect(reason: String) {
+@@ -336,6 +400,23 @@ class ConnectionStateMachine(
          Log.i(TAG, "Started advertising for pairing")
      }
  
@@ -225,6 +421,109 @@ index 78d1ea0..04a7aa3 100644
      /**
       * Stop advertising (user cancelled pairing).
       */
+@@ -481,6 +562,11 @@ class ConnectionStateMachine(
+             return
+         }
+ 
++        if (phoneCallsUs) {
++            waitForPhone(quick = true)
++            return
++        }
++
+         val device = targetDevice ?: bondManager.getBondedDevice()
+         if (device == null) {
+             Log.w(TAG, "No target device for reconnect")
+diff --git a/app/src/main/java/com/watchbridge/ble/ReconnectAdvertiser.kt b/app/src/main/java/com/watchbridge/ble/ReconnectAdvertiser.kt
+new file mode 100644
+index 0000000..b69fd3c
+--- /dev/null
++++ b/app/src/main/java/com/watchbridge/ble/ReconnectAdvertiser.kt
+@@ -0,0 +1,85 @@
++package com.watchbridge.ble
++
++import android.annotation.SuppressLint
++import android.bluetooth.BluetoothManager
++import android.bluetooth.le.AdvertiseCallback
++import android.bluetooth.le.AdvertiseData
++import android.bluetooth.le.AdvertiseSettings
++import android.bluetooth.le.BluetoothLeAdvertiser
++import android.content.Context
++import android.util.Log
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.launch
++
++/**
++ * Lets a paired iPhone come back by itself: the watch shows that it's there, and the Galaxios
++ * app on the iPhone, which waits for it without a time limit, connects. It names nothing and is
++ * not for pairing (that's [BleAdvertiser]); only the iPhone can tell whose watch it is.
++ */
++@SuppressLint("MissingPermission")
++class ReconnectAdvertiser(context: Context, private val scope: CoroutineScope) {
++
++    companion object {
++        private const val TAG = "ReconnectAdvertiser"
++        /** Often at first, when the iPhone is probably near; then once a second, to save power. */
++        private const val QUICK_MS = 2 * 60_000L
++    }
++
++    private val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
++    private var advertiser: BluetoothLeAdvertiser? = null
++    private var slowDown: Job? = null
++
++    private val callback = object : AdvertiseCallback() {
++        override fun onStartSuccess(settings: AdvertiseSettings) {
++            Log.i(TAG, "Visible to the paired iPhone, mode ${settings.mode}")
++        }
++
++        override fun onStartFailure(errorCode: Int) {
++            // The watchdog starts it again
++            Log.w(TAG, "Couldn't become visible: $errorCode")
++        }
++    }
++
++    /** Also starts over when it's already on, as a connection that led to nothing can end it. */
++    fun start(quick: Boolean) {
++        stop()
++        advertise(if (quick) AdvertiseSettings.ADVERTISE_MODE_BALANCED else AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
++        if (quick) slowDown = scope.launch(Dispatchers.Main) {
++            delay(QUICK_MS)
++            advertise(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
++        }
++    }
++
++    private fun advertise(mode: Int) {
++        end()
++        val leAdvertiser = adapter?.takeIf { it.isEnabled }?.bluetoothLeAdvertiser ?: return
++        advertiser = leAdvertiser
++        val settings = AdvertiseSettings.Builder()
++            .setAdvertiseMode(mode)
++            .setConnectable(true)
++            .setTimeout(0)
++            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
++            .build()
++        val data = AdvertiseData.Builder()
++            .setIncludeDeviceName(false)
++            .setIncludeTxPowerLevel(false)
++            .build()
++        runCatching { leAdvertiser.startAdvertising(settings, data, callback) }
++            .onFailure { Log.w(TAG, "Couldn't become visible", it) }
++    }
++
++    fun stop() {
++        slowDown?.cancel()
++        slowDown = null
++        end()
++    }
++
++    private fun end() {
++        // Throws when Bluetooth is off, which has ended it already
++        advertiser?.let { runCatching { it.stopAdvertising(callback) } }
++        advertiser = null
++    }
++}
 diff --git a/app/src/main/java/com/watchbridge/health/HealthRecorder.kt b/app/src/main/java/com/watchbridge/health/HealthRecorder.kt
 index 4e206d2..6013a12 100644
 --- a/app/src/main/java/com/watchbridge/health/HealthRecorder.kt
@@ -424,10 +723,18 @@ index 852d32a..5d02200 100644
              return
          }
 diff --git a/app/src/main/java/com/watchbridge/service/WatchBridgeService.kt b/app/src/main/java/com/watchbridge/service/WatchBridgeService.kt
-index 847e40d..34356e3 100644
+index 847e40d..11f2914 100644
 --- a/app/src/main/java/com/watchbridge/service/WatchBridgeService.kt
 +++ b/app/src/main/java/com/watchbridge/service/WatchBridgeService.kt
-@@ -98,6 +98,7 @@ class WatchBridgeService : Service() {
+@@ -26,6 +26,7 @@ import com.watchbridge.ble.BleAdvertiser
+ import com.watchbridge.ble.BleConnectionManager
+ import com.watchbridge.ble.BondManager
+ import com.watchbridge.ble.ConnectionStateMachine
++import com.watchbridge.ble.ReconnectAdvertiser
+ import com.watchbridge.call.CallLink
+ import com.watchbridge.call.WatchCalls
+ import com.watchbridge.complication.Complications
+@@ -98,6 +99,7 @@ class WatchBridgeService : Service() {
          const val ACTION_STOP = "com.watchbridge.service.STOP"
          const val ACTION_CONNECT_BONDED = "com.watchbridge.service.CONNECT_BONDED"
          const val ACTION_START_ADVERTISING = "com.watchbridge.service.START_ADVERTISING"
@@ -435,7 +742,33 @@ index 847e40d..34356e3 100644
  
          var connectionManager: BleConnectionManager? = null
              private set
-@@ -474,6 +475,11 @@ class WatchBridgeService : Service() {
+@@ -126,6 +128,7 @@ class WatchBridgeService : Service() {
+     private var actionReceiver: NotificationActionReceiver? = null
+     private var mediaSessionBridge: MediaSessionBridge? = null
+     private var healthServer: HealthGattServer? = null
++    private var reconnectAdvertiser: ReconnectAdvertiser? = null
+ 
+     /** When the state machine last changed state; the watchdog measures stuckness from it. */
+     private var lastObservedState = ConnectionStateMachine.State.IDLE
+@@ -222,6 +225,9 @@ class WatchBridgeService : Service() {
+             media.reset()
+             updateNotification("Reconnecting...")
+         }
++        val visible = ReconnectAdvertiser(this, serviceScope)
++        reconnectAdvertiser = visible
++        sm.onWaitForPhone = visible::start
+         sm.onSessionReset = {
+             sessMgr.resetSession()
+         }
+@@ -255,6 +261,7 @@ class WatchBridgeService : Service() {
+             sm.state.collect { state ->
+                 lastObservedState = state
+                 lastStateChangeMs = SystemClock.elapsedRealtime()
++                if (state != ConnectionStateMachine.State.WAITING_FOR_PHONE) visible.stop()
+                 keepAwake(state)
+                 val status = when (state) {
+                     ConnectionStateMachine.State.IDLE -> "Not connected"
+@@ -474,6 +481,11 @@ class WatchBridgeService : Service() {
                      Log.e(TAG, "Cannot start advertising: advertiser=$adv, stateMachine=$sm")
                  }
              }
@@ -447,6 +780,15 @@ index 847e40d..34356e3 100644
              ACTION_STOP -> {
                  stateMachine?.disconnect()
                  advertiser?.close()
+@@ -508,6 +520,8 @@ class WatchBridgeService : Service() {
+ 
+         advertiser?.close()
+         stateMachine?.disconnect()
++        reconnectAdvertiser?.stop()
++        reconnectAdvertiser = null
+         bondManager?.unregister()
+ 
+         try {
 diff --git a/app/src/main/java/com/watchbridge/tile/ReconnectActivity.kt b/app/src/main/java/com/watchbridge/tile/ReconnectActivity.kt
 index 927f9b1..f879438 100644
 --- a/app/src/main/java/com/watchbridge/tile/ReconnectActivity.kt
@@ -493,10 +835,18 @@ index 2c0871b..1e484ce 100644
          startForegroundService(
              Intent(this, WatchBridgeService::class.java)
 diff --git a/app/src/main/java/com/watchbridge/ui/screens/HomeScreen.kt b/app/src/main/java/com/watchbridge/ui/screens/HomeScreen.kt
-index 20c218b..d51f2ea 100644
+index 20c218b..e1b10d6 100644
 --- a/app/src/main/java/com/watchbridge/ui/screens/HomeScreen.kt
 +++ b/app/src/main/java/com/watchbridge/ui/screens/HomeScreen.kt
-@@ -78,7 +78,8 @@ fun HomeScreen(
+@@ -1,6 +1,7 @@
+ package com.watchbridge.ui.screens
+ 
+ import android.content.Intent
++import android.os.Build
+ import androidx.compose.foundation.Image
+ import androidx.compose.foundation.background
+ import androidx.compose.foundation.layout.Arrangement
+@@ -78,7 +79,8 @@ fun HomeScreen(
      onNavigateToShare: () -> Unit,
      onReconnect: () -> Unit,
      onTurnOnBluetooth: () -> Unit,
@@ -506,7 +856,7 @@ index 20c218b..d51f2ea 100644
  ) {
      val context = LocalContext.current
      val hasHealthSensors = remember { com.watchbridge.phone.HealthSensors.isInstalled(context) }
-@@ -239,6 +240,10 @@ fun HomeScreen(
+@@ -239,6 +241,10 @@ fun HomeScreen(
              }
          }
          item { MediaCard(media, onNavigateToMedia) }
@@ -517,6 +867,20 @@ index 20c218b..d51f2ea 100644
          item { NavigationRow("Settings", R.drawable.ic_settings, SystemColors.Gray, onClick = onNavigateToSettings) }
      }
  }
+@@ -258,7 +264,12 @@ private fun statusOf(state: State, usingAndroid: Boolean): Status {
+         State.NOT_SHARING -> Status("No Notifications", "The iPhone isn't sharing them", SystemColors.Orange)
+         State.DISCONNECTED -> Status("Disconnected", null, SystemColors.Red)
+         State.WAITING_TO_RECONNECT -> Status("Disconnected", "Trying again soon", SystemColors.Orange)
+-        State.WAITING_FOR_PHONE -> Status("Out of Reach", "Connects when it's near", SystemColors.Orange)
++        State.WAITING_FOR_PHONE -> Status(
++            "Waiting for iPhone",
++            // There the iPhone makes the connection, and after it restarts only its app does
++            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) "Open Galaxios on it once" else "Connects when it's near",
++            SystemColors.Orange
++        )
+         State.BLUETOOTH_OFF -> Status("Bluetooth Off", null, SystemColors.Red)
+         State.FAILED -> Status("Not Paired", null, SystemColors.Red)
+     }
 diff --git a/app/src/main/java/com/watchbridge/ui/screens/PairingScreen.kt b/app/src/main/java/com/watchbridge/ui/screens/PairingScreen.kt
 index 3c99e52..6766ead 100644
 --- a/app/src/main/java/com/watchbridge/ui/screens/PairingScreen.kt
