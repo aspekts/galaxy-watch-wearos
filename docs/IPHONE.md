@@ -21,11 +21,12 @@ The Bluetooth logs show two faults, both only when the *watch* starts the connec
 
 Every connection the *iPhone* started was encrypted without trouble. So on Android 11 the patch
 no longer calls the iPhone. The watch stays visible, once a second after the first 2 minutes, and
-the Galaxios app on the iPhone connects. On one SM-R800 on 27 December the iPhone came back three
-times with its stored key and no new pairing: after the app was updated, 36 seconds after its
-Bluetooth was switched off (it was off for part of that), and 35 seconds after the link was lost
-in an iPhone restart. The link also held for the whole night. **Not tested yet:** a restart of the
-watch, Bluetooth off and on at the watch, and coming back after hours away.
+the Galaxios app on the iPhone connects. On one SM-R800 on 27 December the iPhone came back every
+time with its stored key and no new pairing: 25 seconds after an update of the app, 36 seconds
+after its Bluetooth was switched off (it was off for part of that), 35 seconds after the link was
+lost in an iPhone restart, and in a restart of the watch, 7 seconds after the watch had started
+Galaxios by itself. The link also held for the whole night. **Not tested yet:** Bluetooth off and
+on at the watch, and coming back after hours away.
 
 If the pairing is broken anyway, **Pair Again** on the Galaxios home screen removes the leftover
 on the watch, which Wear OS has no way to do. Forget the watch on the iPhone first. Used three
@@ -93,8 +94,9 @@ Galaxios fails.
    driver then skips the measurement: 15 times in the night of 27 December. So when no reading
    has come for 11 minutes, the patched app asks for one a second for at most 45 seconds, which
    the driver allows whatever the hub says, and keeps the result only if five values agree.
-   After three failures it tries less often, down to once an hour. **Not proven yet:** that the
-   hub still finds a pulse in that state.
+   After three failures it tries less often, down to once an hour. The build runs on a watch and
+   leaves normal readings alone (7 in an hour, none extra). **Not proven yet:** a direct reading
+   itself, as the hub did not say "off" in that hour, and whether it finds a pulse in that state.
 4. **Health Services on this watch cannot tell sleep.** The patched app estimates it afterwards.
    A night is at least 3 hours, its middle between 22:00 and noon, without a cluster of 8
    screen-ons in 10 minutes, 30 steps, or the charger. It starts with the first half hour
