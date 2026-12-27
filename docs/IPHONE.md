@@ -21,9 +21,11 @@ The Bluetooth logs show two faults, both only when the *watch* starts the connec
 
 Every connection the *iPhone* started was encrypted without trouble. So on Android 11 the patch
 no longer calls the iPhone. The watch stays visible, once a second after the first 2 minutes, and
-the Galaxios app on the iPhone connects. After an iPhone restart, open that app once. This is
-built and its unit tests pass, but **it has not run on a watch**, and it is not proven that the
-iPhone reconnects with the old key.
+the Galaxios app on the iPhone connects. On one SM-R800 on 27 December the iPhone came back twice
+with its stored key and no new pairing: after the app was updated, and 36 seconds after its
+Bluetooth was switched off (it was off for part of that). **Not tested yet:** a restart of the
+watch or of the iPhone, Bluetooth off and on at the watch, and coming back after hours away.
+After an iPhone restart, expect to open the Galaxios app on it once.
 
 If the pairing is broken anyway, **Pair Again** on the Galaxios home screen removes the leftover
 on the watch, which Wear OS has no way to do. Forget the watch on the iPhone first. Used three
