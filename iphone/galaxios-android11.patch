@@ -594,23 +594,54 @@ index 4e206d2..6013a12 100644
          Log.i(TAG, "Received ${intervals.size} intervals, ${heartRates.size} heart rates; kept ${kept.size}")
  
          heartRates.maxByOrNull { it.start }?.let { HealthGattServer.instance?.sendHeartRate(it) }
+diff --git a/app/src/main/java/com/watchbridge/health/HealthStore.kt b/app/src/main/java/com/watchbridge/health/HealthStore.kt
+index d31929f..666af57 100644
+--- a/app/src/main/java/com/watchbridge/health/HealthStore.kt
++++ b/app/src/main/java/com/watchbridge/health/HealthStore.kt
+@@ -101,6 +101,21 @@ class HealthStore private constructor(context: Context) :
+             }
+         }
+ 
++    /** Everything that ended after then, by start. */
++    @Synchronized
++    fun since(time: Long): List<HealthRecord> =
++        readableDatabase.query(
++            "records", arrayOf("type", "start", "end", "value"),
++            "end >= ?", arrayOf(time.toString()), null, null, "start"
++        ).use { cursor ->
++            buildList {
++                while (cursor.moveToNext()) {
++                    val type = HealthType.of(cursor.getInt(0)) ?: continue
++                    add(HealthRecord(type, cursor.getLong(1), cursor.getLong(2), cursor.getDouble(3)))
++                }
++            }
++        }
++
+     /** The newest id ever given out, also if that record has since been deleted. */
+     fun newestId(): Long = number("SELECT seq FROM sqlite_sequence WHERE name = 'records'").toLong()
+ 
 diff --git a/app/src/main/java/com/watchbridge/health/HeartRateSampler.kt b/app/src/main/java/com/watchbridge/health/HeartRateSampler.kt
 new file mode 100644
-index 0000000..477a27f
+index 0000000..d2b7aff
 --- /dev/null
 +++ b/app/src/main/java/com/watchbridge/health/HeartRateSampler.kt
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,202 @@
 +package com.watchbridge.health
 +
 +import android.Manifest
++import android.app.AlarmManager
 +import android.content.Context
++import android.content.Intent
++import android.content.IntentFilter
 +import android.hardware.Sensor
 +import android.hardware.SensorEvent
 +import android.hardware.SensorEventListener
 +import android.hardware.SensorManager
++import android.os.BatteryManager
 +import android.os.Build
 +import android.os.Handler
 +import android.os.HandlerThread
++import android.os.PowerManager
 +import android.os.SystemClock
 +import android.util.Log
 +
@@ -621,6 +652,10 @@ index 0000000..477a27f
 + * Asking for a reading every ten minutes matters: the port's sensor driver then lights the sensor
 + * for well under a minute each time, and not at all off the wrist. Faster than once a minute and
 + * the light would stay on all day.
++ *
++ * But its idea of "off the wrist" is wrong in bed: after ten minutes of lying still the sensor hub
++ * says so, and 15 of 37 readings of one night were skipped. When a reading stays away, [lookNow]
++ * measures anyway and lets the pulse decide.
 + */
 +object HeartRateSampler {
 +
@@ -631,6 +666,15 @@ index 0000000..477a27f
 +    private var manager: SensorManager? = null
 +    private var thread: HandlerThread? = null
 +    private var listener: SensorEventListener? = null
++    private var alarm: AlarmManager.OnAlarmListener? = null
++    private var direct: DirectReading? = null
++    private var misses = 0
++
++    /** A little after the driver's own turn. */
++    private const val MISSED_MS = 11 * 60_000L
++    private const val DIRECT_US = 1_000_000
++    private const val DIRECT_MS = 45_000L
++    private const val WAKE_LOCK_TAG = "Galaxios::HeartRate"
 +
 +    private fun sensor(context: Context): Sensor? =
 +        context.getSystemService(SensorManager::class.java).getDefaultSensor(Sensor.TYPE_HEART_RATE, false)
@@ -647,6 +691,10 @@ index 0000000..477a27f
 +        if (wanted == (listener != null)) return
 +        if (!wanted) {
 +            manager?.unregisterListener(listener)
++            direct?.let { manager?.unregisterListener(it) }
++            alarm?.let { context.getSystemService(AlarmManager::class.java).cancel(it) }
++            direct = null
++            alarm = null
 +            thread?.quitSafely()
 +            manager = null
 +            thread = null
@@ -660,6 +708,8 @@ index 0000000..477a27f
 +        val worker = HandlerThread(TAG).apply { start() }
 +        val receiver = object : SensorEventListener {
 +            override fun onSensorChanged(event: SensorEvent) {
++                // This one also gets the direct reading's values, before they have settled
++                if (direct != null) return
 +                val boot = System.currentTimeMillis() - SystemClock.elapsedRealtime()
 +                record(event.values[0], event.timestamp, boot)?.let { keep(app, it) }
 +            }
@@ -675,6 +725,88 @@ index 0000000..477a27f
 +        thread = worker
 +        listener = receiver
 +        Log.i(TAG, "One reading every ${PERIOD_US / 60_000_000} minutes")
++        misses = 0
++        lookLater(app)
++    }
++
++    /** Wakes the watch if no reading has come by then; every reading puts it off again. */
++    @Synchronized
++    private fun lookLater(context: Context) {
++        val worker = thread ?: return
++        val alarms = context.getSystemService(AlarmManager::class.java)
++        alarm?.let { alarms.cancel(it) }
++        val next = AlarmManager.OnAlarmListener { lookNow(context) }
++        alarm = next
++        alarms.setExact(
++            AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + waitMs(misses), TAG, next,
++            Handler(worker.looper)
++        )
++    }
++
++    /** Longer after every miss: the watch is probably on a table, where the light is wasted. */
++    fun waitMs(misses: Int): Long = if (misses < 3) MISSED_MS else minOf(MISSED_MS * (misses - 1), 60 * 60_000L)
++
++    @Synchronized
++    private fun lookNow(context: Context) {
++        val sensors = manager ?: return
++        val worker = thread ?: return
++        if (direct != null) return
++        val battery = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
++        if ((battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0) return lookLater(context)
++        val heart = sensor(context) ?: return
++        val lock = context.getSystemService(PowerManager::class.java)
++            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
++        lock.acquire(DIRECT_MS + 5_000)
++        val handler = Handler(worker.looper)
++        val reading = DirectReading { bpm, sinceBootNs -> finish(context, lock, bpm, sinceBootNs) }
++        direct = reading
++        if (!sensors.registerListener(reading, heart, DIRECT_US, handler)) return finish(context, lock, null, 0)
++        handler.postDelayed({ if (direct === reading) finish(context, lock, null, 0) }, DIRECT_MS)
++    }
++
++    @Synchronized
++    private fun finish(context: Context, lock: PowerManager.WakeLock, bpm: Float?, sinceBootNs: Long) {
++        val reading = direct ?: return
++        manager?.unregisterListener(reading)
++        direct = null
++        val record = bpm?.let {
++            record(it, sinceBootNs, System.currentTimeMillis() - SystemClock.elapsedRealtime())
++        }
++        misses = if (record == null) misses + 1 else 0
++        Log.i(TAG, if (record == null) "No pulse, $misses in a row" else "Measured directly: the driver had skipped it")
++        if (record != null) keep(context, record) else lookLater(context)
++        if (lock.isHeld) lock.release()
++    }
++
++    /** Waits for the values to settle, then for five in a row that agree. */
++    class DirectReading(private val onReading: (Float, Long) -> Unit) : SensorEventListener {
++        private var startNs = 0L
++        private val steady = ArrayDeque<Float>()
++
++        override fun onSensorChanged(event: SensorEvent) {
++            settled(event.values[0], event.timestamp)?.let { onReading(it, event.timestamp) }
++        }
++
++        override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) = Unit
++
++        fun settled(bpm: Float, timeNs: Long): Float? {
++            if (startNs == 0L) startNs = timeNs
++            if (timeNs - startNs < SETTLE_NS) return null
++            if (bpm !in PLAUSIBLE) {
++                steady.clear()
++                return null
++            }
++            steady += bpm
++            if (steady.size > AGREE) steady.removeFirst()
++            if (steady.size < AGREE || steady.max() - steady.min() > SPREAD) return null
++            return steady.sorted()[AGREE / 2]
++        }
++
++        private companion object {
++            const val SETTLE_NS = 10_000_000_000L
++            const val AGREE = 5
++            const val SPREAD = 6f
++        }
 +    }
 +
 +    /** A reading as a record, or null if it isn't a heart rate (0 means no contact). */
@@ -692,6 +824,174 @@ index 0000000..477a27f
 +        Log.i(TAG, "Received a reading; kept ${kept.size}")
 +        if (kept.isNotEmpty()) HealthRecorder.refreshGlances(context)
 +        HealthGattServer.instance?.sendHeartRate(reading)
++        misses = 0
++        lookLater(context)
++    }
++}
+diff --git a/app/src/main/java/com/watchbridge/health/SleepEstimate.kt b/app/src/main/java/com/watchbridge/health/SleepEstimate.kt
+new file mode 100644
+index 0000000..f9b578f
+--- /dev/null
++++ b/app/src/main/java/com/watchbridge/health/SleepEstimate.kt
+@@ -0,0 +1,160 @@
++package com.watchbridge.health
++
++import android.content.Context
++import android.os.Build
++import android.util.Log
++import java.io.File
++import java.time.Instant
++import java.time.ZoneId
++
++/**
++ * Sleep on watches whose Health Services can't tell (Android 11): worked out afterwards from
++ * what the watch notices anyway. It's an estimate of when, not of how deep.
++ *
++ * Turning over raises the wrist and lights the screen, up to five times in ten minutes on the
++ * night this was fitted to; someone awake and using the watch lights it eight times or more. So
++ * a few of those don't end a sleep, but a cluster, steps, or the charger does.
++ */
++object SleepEstimate {
++
++    private const val CLUSTER = 8
++    private const val CLUSTER_S = 10 * 60L
++    private const val STEPS = 30
++    /** A longer interval says little about when in it the steps were taken: most likely the end. */
++    private const val STEPS_WITHIN_S = 10 * 60L
++    private const val JOIN_ACTIVE_S = 15 * 60L
++
++    /** Asleep only from the first half hour without any sign of life. */
++    private const val CALM_S = 30 * 60L
++    private const val MIN_PART_S = 45 * 60L
++    /** Up for less than this is part of the same night. */
++    private const val MAX_BREAK_S = 30 * 60L
++    private const val MIN_NIGHT_S = 3 * 3600L
++    private const val MIN_READINGS = 5
++
++    /**
++     * The parts of the latest finished night in [from]..[now], or nothing. All times are seconds
++     * since 1970; [screenOns] ascending. [hourOf] gives the local hour.
++     */
++    fun night(
++        screenOns: List<Long>, records: List<HealthRecord>, charging: List<LongRange>,
++        from: Long, now: Long, hourOf: (Long) -> Int
++    ): List<LongRange> {
++        val steps = records.filter { it.type == HealthType.STEPS && it.value >= STEPS }
++            .map { maxOf(it.start, it.end - STEPS_WITHIN_S)..it.end }
++        val clusters = (0..screenOns.size - CLUSTER).map { screenOns[it]..screenOns[it + CLUSTER - 1] }
++            .filter { it.last - it.first <= CLUSTER_S }
++        val active = join((steps + clusters + charging).sortedBy { it.first }, JOIN_ACTIVE_S)
++
++        // Quiet between two active times; what is still going on isn't finished
++        val quiet = active.zipWithNext { a, b -> a.last..b.first }
++            .filter { it.first >= from && it.last <= now - MAX_BREAK_S }
++        val nights = mutableListOf<MutableList<LongRange>>()
++        for (part in quiet) {
++            val night = nights.lastOrNull()?.takeIf { part.first - it.last().last <= MAX_BREAK_S }
++            // Falling asleep again after a short break: the next stir or two don't mean awake
++            val start = if (night != null) part.first else {
++                val signs = listOf(part.first) + screenOns.filter { it > part.first && it < part.last } + part.last
++                signs.zipWithNext().firstOrNull { (a, b) -> b - a >= CALM_S }?.first ?: continue
++            }
++            if (part.last - start < MIN_PART_S) continue
++            if (night != null) night += start..part.last else nights += mutableListOf(start..part.last)
++        }
++        return nights.lastOrNull { night ->
++            val middle = (night.first().first + night.last().last) / 2
++            night.sumOf { it.last - it.first } >= MIN_NIGHT_S &&
++                (hourOf(middle) >= 22 || hourOf(middle) < 12) &&
++                heartIsCalm(night, records)
++        }.orEmpty()
++    }
++
++    /** A film or a desk is quiet too, but the heart is slower asleep. Unknown counts as yes. */
++    private fun heartIsCalm(night: List<LongRange>, records: List<HealthRecord>): Boolean {
++        val (asleep, awake) = records.filter { it.type == HealthType.HEART_RATE }
++            .partition { reading -> night.any { reading.start in it } }
++        if (asleep.size < MIN_READINGS || awake.size < MIN_READINGS) return true
++        return median(asleep) < median(awake)
++    }
++
++    private fun median(readings: List<HealthRecord>) = readings.map { it.value }.sorted()[readings.size / 2]
++
++    private fun join(ranges: List<LongRange>, gap: Long): List<LongRange> {
++        val joined = mutableListOf<LongRange>()
++        for (range in ranges) {
++            val last = joined.lastOrNull()
++            if (last != null && range.first - last.last <= gap) {
++                joined[joined.size - 1] = last.first..maxOf(last.last, range.last)
++            } else joined += range
++        }
++        return joined
++    }
++}
++
++/** Keeps the signs of life [SleepEstimate] needs, and stores a night once it's over. */
++object SleepWatch {
++    private const val TAG = "SleepWatch"
++    private const val FILE = "signs.txt"
++    private const val KEY_UNTIL = "slept_until"
++    private const val WINDOW_S = 30 * 3600L
++    private const val LOOK_EVERY_S = 5 * 60L
++
++    private var signs: MutableList<Pair<Char, Long>>? = null
++    private var lookedAt = 0L
++
++    fun isNeeded(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.S
++
++    fun screenOn(context: Context) = note(context, 'S')
++    fun charger(context: Context, on: Boolean) = note(context, if (on) 'C' else 'D')
++
++    @Synchronized
++    private fun note(context: Context, sign: Char) {
++        if (!isNeeded() || !HealthRecorder.isEnabled(context)) return
++        val now = System.currentTimeMillis() / 1000
++        val file = File(context.filesDir, FILE)
++        val all = signs ?: load(file, now).also { signs = it }
++        all += sign to now
++        runCatching { file.appendText("$sign $now\n") }.onFailure { Log.w(TAG, "Couldn't keep a sign", it) }
++        if (now - lookedAt < LOOK_EVERY_S) return
++        lookedAt = now
++        look(context, all, now)
++    }
++
++    private fun load(file: File, now: Long): MutableList<Pair<Char, Long>> {
++        val all = parse(runCatching { file.readLines() }.getOrDefault(emptyList()), now - WINDOW_S)
++        runCatching { file.writeText(all.joinToString("") { "${it.first} ${it.second}\n" }) }
++        return all.toMutableList()
++    }
++
++    fun parse(lines: List<String>, since: Long): List<Pair<Char, Long>> = lines.mapNotNull { line ->
++        val time = line.drop(2).toLongOrNull() ?: return@mapNotNull null
++        (line[0] to time).takeIf { time >= since }
++    }.sortedBy { it.second }
++
++    /** Off the charger is only known from its two ends; one still going on lasts until now. */
++    fun charging(signs: List<Pair<Char, Long>>, from: Long, now: Long): List<LongRange> {
++        val ranges = mutableListOf<LongRange>()
++        var since: Long? = if (signs.firstOrNull { it.first != 'S' }?.first == 'D') from else null
++        for ((sign, time) in signs) when (sign) {
++            'C' -> if (since == null) since = time
++            'D' -> since?.let { ranges += it..time; since = null }
++        }
++        since?.let { ranges += it..now }
++        return ranges
++    }
++
++    private fun look(context: Context, all: MutableList<Pair<Char, Long>>, now: Long) {
++        all.removeAll { it.second < now - WINDOW_S }
++        val prefs = context.getSharedPreferences(HealthStore.PREFS_NAME, Context.MODE_PRIVATE)
++        val from = maxOf(now - WINDOW_S, all.firstOrNull()?.second ?: now, prefs.getLong(KEY_UNTIL, 0))
++        val store = HealthStore.get(context)
++        val zone = ZoneId.systemDefault()
++        val night = SleepEstimate.night(
++            all.filter { it.first == 'S' }.map { it.second }, store.since(now - WINDOW_S),
++            charging(all, from, now), from, now
++        ) { Instant.ofEpochSecond(it).atZone(zone).hour }
++        if (night.isEmpty()) return
++        prefs.edit().putLong(KEY_UNTIL, night.last().last).apply()
++        store.add(night.map { HealthRecord(HealthType.SLEEP, it.first, it.last, 1.0) })
++        Log.i(TAG, "A night in ${night.size} parts, ${night.sumOf { it.last - it.first } / 60} minutes asleep")
 +    }
 +}
 diff --git a/app/src/main/java/com/watchbridge/phone/VoiceMemo.kt b/app/src/main/java/com/watchbridge/phone/VoiceMemo.kt
@@ -723,7 +1023,7 @@ index 852d32a..5d02200 100644
              return
          }
 diff --git a/app/src/main/java/com/watchbridge/service/WatchBridgeService.kt b/app/src/main/java/com/watchbridge/service/WatchBridgeService.kt
-index 847e40d..11f2914 100644
+index 847e40d..83e3239 100644
 --- a/app/src/main/java/com/watchbridge/service/WatchBridgeService.kt
 +++ b/app/src/main/java/com/watchbridge/service/WatchBridgeService.kt
 @@ -26,6 +26,7 @@ import com.watchbridge.ble.BleAdvertiser
@@ -750,7 +1050,21 @@ index 847e40d..11f2914 100644
  
      /** When the state machine last changed state; the watchdog measures stuckness from it. */
      private var lastObservedState = ConnectionStateMachine.State.IDLE
-@@ -222,6 +225,9 @@ class WatchBridgeService : Service() {
+@@ -135,7 +138,13 @@ class WatchBridgeService : Service() {
+     /** Screen-on nudge: the user just raised their wrist — recover right now, not in minutes. */
+     private val screenOnReceiver = object : BroadcastReceiver() {
+         override fun onReceive(context: Context, intent: Intent) {
++            if (intent.action == Intent.ACTION_POWER_CONNECTED || intent.action == Intent.ACTION_POWER_DISCONNECTED) {
++                val on = intent.action == Intent.ACTION_POWER_CONNECTED
++                serviceScope.launch(Dispatchers.IO) { com.watchbridge.health.SleepWatch.charger(context, on) }
++                return
++            }
+             if (intent.action != Intent.ACTION_SCREEN_ON) return
++            serviceScope.launch(Dispatchers.IO) { com.watchbridge.health.SleepWatch.screenOn(context) }
+             // The morning card, the first time the screen comes on each day
+             serviceScope.launch(Dispatchers.IO) { com.watchbridge.phone.Morning.onScreenOn(context) }
+             val sm = stateMachine ?: return
+@@ -222,6 +231,9 @@ class WatchBridgeService : Service() {
              media.reset()
              updateNotification("Reconnecting...")
          }
@@ -760,7 +1074,7 @@ index 847e40d..11f2914 100644
          sm.onSessionReset = {
              sessMgr.resetSession()
          }
-@@ -255,6 +261,7 @@ class WatchBridgeService : Service() {
+@@ -255,6 +267,7 @@ class WatchBridgeService : Service() {
              sm.state.collect { state ->
                  lastObservedState = state
                  lastStateChangeMs = SystemClock.elapsedRealtime()
@@ -768,7 +1082,19 @@ index 847e40d..11f2914 100644
                  keepAwake(state)
                  val status = when (state) {
                      ConnectionStateMachine.State.IDLE -> "Not connected"
-@@ -474,6 +481,11 @@ class WatchBridgeService : Service() {
+@@ -355,7 +368,10 @@ class WatchBridgeService : Service() {
+                 kickStalledReconnect(sm, WATCHDOG_STUCK_MS)
+             }
+         }
+-        registerReceiver(screenOnReceiver, IntentFilter(Intent.ACTION_SCREEN_ON))
++        registerReceiver(screenOnReceiver, IntentFilter(Intent.ACTION_SCREEN_ON).apply {
++            addAction(Intent.ACTION_POWER_CONNECTED)
++            addAction(Intent.ACTION_POWER_DISCONNECTED)
++        })
+ 
+         // Before the phone connects, so it finds the health and battery services right away
+         healthServer = HealthGattServer(this).apply {
+@@ -474,6 +490,11 @@ class WatchBridgeService : Service() {
                      Log.e(TAG, "Cannot start advertising: advertiser=$adv, stateMachine=$sm")
                  }
              }
@@ -780,7 +1106,7 @@ index 847e40d..11f2914 100644
              ACTION_STOP -> {
                  stateMachine?.disconnect()
                  advertiser?.close()
-@@ -508,6 +520,8 @@ class WatchBridgeService : Service() {
+@@ -508,6 +529,8 @@ class WatchBridgeService : Service() {
  
          advertiser?.close()
          stateMachine?.disconnect()
@@ -994,6 +1320,108 @@ index 9afe3e0..48be494 100644
 +        }
 +    }
  }
+diff --git a/app/src/test/java/com/watchbridge/health/SleepEstimateTest.kt b/app/src/test/java/com/watchbridge/health/SleepEstimateTest.kt
+new file mode 100644
+index 0000000..3e8ac59
+--- /dev/null
++++ b/app/src/test/java/com/watchbridge/health/SleepEstimateTest.kt
+@@ -0,0 +1,96 @@
++package com.watchbridge.health
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class SleepEstimateTest {
++    /** Screen-ons per ten minutes from 03:30, one real night on an SM-R800: asleep "near 4:45-5", up at about 10:40. */
++    private val counts = listOf(
++        3, 5, 0, 4, 0, 1, 2, 11, 0, 0, 0, 0, 1, 3, 1, 0, 0, 0, 0, 0, 5, 1, 3, 3, 1, 2, 3, 0, 0, 3, 0, 1, 4, 4, 5, 0, 1,
++        2, 4, 2, 2, 1, 0, 11
++    )
++
++    private fun t(hour: Int, minute: Int) = hour * 3600L + minute * 60
++    private val hourOf = { time: Long -> (time / 3600 % 24).toInt() }
++
++    private fun screenOns(perTen: List<Int>, from: Long) = perTen.flatMapIndexed { i, n ->
++        // The first seven minutes of each: the last one before falling asleep was at 04:46:50
++        (0 until n).map { from + i * 600 + it * 410L / maxOf(1, n - 1) }
++    }
++
++    private val onCharger = listOf(t(0, 0)..t(3, 25))
++
++    private fun night(ons: List<Long>, now: Long, records: List<HealthRecord> = emptyList(), charging: List<LongRange> = onCharger) =
++        SleepEstimate.night(ons, records, charging, 0, now, hourOf)
++
++    @Test
++    fun `the night it was fitted to`() {
++        val found = night(screenOns(counts, t(3, 30)), t(11, 30)).single()
++        assertTrue("${found.first}", found.first in t(4, 45)..t(5, 0))
++        assertTrue("${found.last}", found.last in t(10, 35)..t(10, 45))
++    }
++
++    @Test
++    fun `a night isn't stored before it's surely over`() {
++        assertTrue(night(screenOns(counts, t(3, 30)), t(10, 50)).isEmpty())
++        assertTrue(night(screenOns(counts.dropLast(1), t(3, 30)), t(10, 40)).isEmpty())
++    }
++
++    @Test
++    fun `a trip to the bathroom splits the night`() {
++        val steps = HealthRecord(HealthType.STEPS, t(7, 0), t(7, 4), 60.0)
++        val parts = night(screenOns(counts, t(3, 30)), t(11, 30), listOf(steps))
++        assertEquals(2, parts.size)
++        assertEquals(t(7, 0), parts[0].last)
++        assertTrue(parts[1].first >= t(7, 4))
++    }
++
++    @Test
++    fun `a quiet afternoon and a short nap aren't a night`() {
++        val busy = List(3) { 9 }
++        assertTrue(night(screenOns(busy + List(24) { 0 } + busy, t(13, 0)), t(20, 0), charging = emptyList()).isEmpty())
++        assertTrue(night(screenOns(busy + List(12) { 0 } + busy, t(1, 0)), t(8, 0), charging = emptyList()).isEmpty())
++    }
++
++    @Test
++    fun `a long film late in the evening has a waking heart`() {
++        val ons = screenOns(List(3) { 9 } + List(22) { 0 } + List(3) { 9 }, t(21, 0))
++        fun hearts(film: Double) = (0 until 30).map {
++            val time = t(17, 0) + it * 900
++            HealthRecord(HealthType.HEART_RATE, time, time, if (time in t(21, 30)..t(25, 10)) film else 70.0)
++        }
++        assertTrue(night(ons, t(27, 0), hearts(72.0), emptyList()).isEmpty())
++        assertEquals(1, night(ons, t(27, 0), hearts(55.0), emptyList()).size)
++    }
++
++    @Test
++    fun `no signs, no sleep`() {
++        assertTrue(night(emptyList(), t(12, 0), charging = emptyList()).isEmpty())
++    }
++
++    @Test
++    fun `charging times come from their ends`() {
++        val signs = SleepWatch.parse(listOf("D 100", "S 150", "C 200", "nonsense", "D 300", "C 400"), 50)
++        assertEquals(listOf(50L..100L, 200L..300L, 400L..500L), SleepWatch.charging(signs, 50, 500))
++    }
++
++    @Test
++    fun `a direct reading waits until the values agree`() {
++        val reading = HeartRateSampler.DirectReading { _, _ -> }
++        val second = 1_000_000_000L
++        for (s in 1L..10L) assertNull(reading.settled(60f, s * second))
++        for (s in 11L..14L) assertNull(reading.settled(60f, s * second))
++        assertEquals(60f, reading.settled(61f, 15 * second))
++        // Lost contact, then values all over the place, as on a table
++        assertNull(reading.settled(0f, 16 * second))
++        listOf(50f, 90f, 60f, 120f, 70f, 40f).forEachIndexed { i, v -> assertNull(reading.settled(v, (17 + i) * second)) }
++    }
++
++    @Test
++    fun `on a table it looks less and less often`() {
++        val waits = (0..12).map { HeartRateSampler.waitMs(it) / 60_000 }
++        assertEquals(listOf(11L, 11L, 11L, 22L, 33L, 44L, 55L, 60L, 60L), waits.take(9))
++    }
++}
 diff --git a/install-watch.ps1 b/install-watch.ps1
 index 29ef508..e00851d 100644
 --- a/install-watch.ps1

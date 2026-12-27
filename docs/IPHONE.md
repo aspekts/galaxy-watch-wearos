@@ -21,11 +21,11 @@ The Bluetooth logs show two faults, both only when the *watch* starts the connec
 
 Every connection the *iPhone* started was encrypted without trouble. So on Android 11 the patch
 no longer calls the iPhone. The watch stays visible, once a second after the first 2 minutes, and
-the Galaxios app on the iPhone connects. On one SM-R800 on 27 December the iPhone came back twice
-with its stored key and no new pairing: after the app was updated, and 36 seconds after its
-Bluetooth was switched off (it was off for part of that). **Not tested yet:** a restart of the
-watch or of the iPhone, Bluetooth off and on at the watch, and coming back after hours away.
-After an iPhone restart, expect to open the Galaxios app on it once.
+the Galaxios app on the iPhone connects. On one SM-R800 on 27 December the iPhone came back three
+times with its stored key and no new pairing: after the app was updated, 36 seconds after its
+Bluetooth was switched off (it was off for part of that), and 35 seconds after the link was lost
+in an iPhone restart. The link also held for the whole night. **Not tested yet:** a restart of the
+watch, Bluetooth off and on at the watch, and coming back after hours away.
 
 If the pairing is broken anyway, **Pair Again** on the Galaxios home screen removes the leftover
 on the watch, which Wear OS has no way to do. Forget the watch on the iPhone first. Used three
@@ -47,7 +47,7 @@ notifications.
 | Incoming calls: see, answer, decline | Yes | Should work, but talk on the iPhone: call audio on this port is broken (#23) |
 | Replying to iMessages and texts | Yes, says its README (the way a car does), one person at a time | Unknown |
 | Internet through the iPhone | No | No. Use Wi-Fi, or the iPhone's hotspot |
-| Steps, heart rate, workouts in Apple Health | Yes, with a second app on the iPhone | Steps are recorded once you turn on Record Health (below). Heart rate: patched, to be confirmed on the wrist. No sleep: this watch's Health Services does not offer it. The iPhone app is signed for 7 days at a time with a free Apple ID |
+| Steps, heart rate, workouts in Apple Health | Yes, with a second app on the iPhone | Steps are recorded once you turn on Record Health (below). Heart rate: measured on the wrist and received by the iPhone app; its display in Apple Health is not confirmed. Sleep: an estimate of when, no stages, new and not yet tried for a night (below). The iPhone app is signed for 7 days at a time with a free Apple ID |
 | Google account and Play Store on the watch | After a phone set-up | Unknown without one. Apps can be installed with `adb` |
 
 Other apps: Bridge needs
@@ -74,7 +74,7 @@ Galaxios fails.
    there, lacked one that does, and used a call that is missing (asking for the iPhone's
    notification service in the watch's Bluetooth broadcast). WatchBridge and WristLink, which
    say they support Wear OS 3, have the same three problems in their code. With the patch, the
-   app builds, its 59 tests pass, and Google's checker finds no call that Android 11 lacks.
+   app builds, its 68 tests pass, and Google's checker finds no call that Android 11 lacks.
 
    Without that broadcast the iPhone does not list the watch in Settings. So the first
    connection comes from a Bluetooth app on the iPhone, after which the watch asks to pair. That
@@ -88,6 +88,20 @@ Galaxios fails.
    sensor driver then lights it for under a minute each time, and not at all off the wrist.
    Heart rate during workouts still comes from Health Services, so it needs the driver change
    in `src/hal/sensors_r800.c` (a wake-up copy of the sensor), which `mkcandidate.py --sensors` adds to a package.
+
+   Lying still for about ten minutes makes Samsung's sensor hub report "off the wrist", and the
+   driver then skips the measurement: 15 times in the night of 27 December. So when no reading
+   has come for 11 minutes, the patched app asks for one a second for at most 45 seconds, which
+   the driver allows whatever the hub says, and keeps the result only if five values agree.
+   After three failures it tries less often, down to once an hour. **Not proven yet:** that the
+   hub still finds a pulse in that state.
+4. **Health Services on this watch cannot tell sleep.** The patched app estimates it afterwards.
+   A night is at least 3 hours, its middle between 22:00 and noon, without a cluster of 8
+   screen-ons in 10 minutes, 30 steps, or the charger. It starts with the first half hour
+   without the screen coming on; a break of up to 30 minutes splits it in two parts. If there
+   are enough readings, the heart must be slower than outside it. It is written once the night
+   has been over for half an hour. **Fitted to a single night of one person**, so treat the
+   times as rough: reading in bed without touching the watch counts as sleep.
 
 ## Steps
 
