@@ -28,6 +28,12 @@ lost in an iPhone restart, and in a restart of the watch, 7 seconds after the wa
 Galaxios by itself. The link also held for the whole night. **Not tested yet:** Bluetooth off and
 on at the watch, and coming back after hours away.
 
+**With deep sleep the link is not reliable.** In the night of 28 December it was lost five times in
+six and a half hours and came back each time, once only after 11 minutes. The sixth time it stayed
+down for hours: the watch was no longer visible. Probable cause: Galaxios remembered a leftover
+entry of the iPhone, Android removed it, and the app then took the iPhone for unpaired. The patch
+now falls back to the entry that is left, and keeps the watch visible whatever failed before.
+
 If the pairing is broken anyway, **Pair Again** on the Galaxios home screen removes the leftover
 on the watch, which Wear OS has no way to do. Forget the watch on the iPhone first. Used three
 times on a watch so far; each time the pairing after it worked.
@@ -75,7 +81,7 @@ Galaxios fails.
    there, lacked one that does, and used a call that is missing (asking for the iPhone's
    notification service in the watch's Bluetooth broadcast). WatchBridge and WristLink, which
    say they support Wear OS 3, have the same three problems in their code. With the patch, the
-   app builds, its 68 tests pass, and Google's checker finds no call that Android 11 lacks.
+   app builds, its 70 tests pass, and Google's checker finds no call that Android 11 lacks.
 
    Without that broadcast the iPhone does not list the watch in Settings. So the first
    connection comes from a Bluetooth app on the iPhone, after which the watch asks to pair. That
@@ -95,14 +101,16 @@ Galaxios fails.
    has come for 11 minutes, the patched app asks for one a second for at most 45 seconds, which
    the driver allows whatever the hub says, and keeps the result only if five values agree.
    After three failures it tries less often, down to once an hour. The build runs on a watch and
-   leaves normal readings alone (7 in an hour, none extra). **Not proven yet:** a direct reading
-   itself, as the hub did not say "off" in that hour, and whether it finds a pulse in that state.
+   leaves normal readings alone (7 in an hour, none extra). In its first night it made 47 direct
+   readings, none without a pulse. Most of them were not due to the hub: in deep sleep the
+   driver's own timer stands still.
 4. **Health Services on this watch cannot tell sleep.** The patched app estimates it afterwards.
    A night is at least 3 hours, its middle between 22:00 and noon, without a cluster of 8
    screen-ons in 10 minutes, 30 steps, or the charger. It starts with the first half hour
    without the screen coming on; a break of up to 30 minutes splits it in two parts. If there
-   are enough readings, the heart must be slower than outside it. It is written once the night
-   has been over for half an hour. **Fitted to a single night of one person**, so treat the
+   are enough readings, the heart must not be more than 5 % faster than outside it (it was equal
+   on the second night, so it says little). It is written once the night
+   has been over for half an hour. **Fitted to two nights of one person**, so treat the
    times as rough: reading in bed without touching the watch counts as sleep.
 
 ## Steps
