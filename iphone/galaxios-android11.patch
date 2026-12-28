@@ -609,8 +609,43 @@ index 0000000..b69fd3c
 +        advertiser = null
 +    }
 +}
+diff --git a/app/src/main/java/com/watchbridge/health/HealthGattServer.kt b/app/src/main/java/com/watchbridge/health/HealthGattServer.kt
+index 45c38f9..4d951b2 100644
+--- a/app/src/main/java/com/watchbridge/health/HealthGattServer.kt
++++ b/app/src/main/java/com/watchbridge/health/HealthGattServer.kt
+@@ -129,6 +129,7 @@ class HealthGattServer(private val context: Context) {
+         }
+         server = opened
+         instance = this
++        store.sendSleepAgainOnce()
+         scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+         monitor.start()
+         pendingServices.clear()
+@@ -319,7 +320,12 @@ class HealthGattServer(private val context: Context) {
+             while (true) {
+                 val batch = store.after(last, READ_BATCH)
+                 if (batch.isEmpty()) break
+-                for (chunk in batch.chunked(HealthProtocol.recordsPerFrame(payloadSize))) {
++                // One record always fits, whatever packet size Android 11 reports: a frame that is
++                // cut off is dropped by the iPhone, which then still accepts the end marker
++                val perFrame =
++                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) 1
++                    else HealthProtocol.recordsPerFrame(payloadSize)
++                for (chunk in batch.chunked(perFrame)) {
+                     val frame = HealthProtocol.recordsFrame(chunk)
+                     if (!notify(device, SYNC_SERVICE, SYNC_DATA, frame)) {
+                         Log.w(TAG, "Sending stopped after $count records; the phone will ask again")
+@@ -330,7 +336,7 @@ class HealthGattServer(private val context: Context) {
+                 }
+             }
+             notify(device, SYNC_SERVICE, SYNC_DATA, HealthProtocol.endFrame(last))
+-            Log.i(TAG, "Sent $count records")
++            Log.i(TAG, "Sent $count records, packet size $payloadSize")
+         }
+     }
+ 
 diff --git a/app/src/main/java/com/watchbridge/health/HealthRecorder.kt b/app/src/main/java/com/watchbridge/health/HealthRecorder.kt
-index 4e206d2..6013a12 100644
+index 4e206d2..b352efc 100644
 --- a/app/src/main/java/com/watchbridge/health/HealthRecorder.kt
 +++ b/app/src/main/java/com/watchbridge/health/HealthRecorder.kt
 @@ -53,6 +53,19 @@ object HealthRecorder {
@@ -633,25 +668,34 @@ index 4e206d2..6013a12 100644
      fun isGranted(context: Context, permission: String): Boolean =
          ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
  
-@@ -61,6 +74,8 @@ object HealthRecorder {
+@@ -61,6 +74,10 @@ object HealthRecorder {
       * this runs every time the bridge starts.
       */
      suspend fun apply(context: Context) {
 +        val ownHeartRate = HeartRateSampler.isNeeded(context)
 +        HeartRateSampler.apply(context)
++        val ownSteps = StepSampler.isNeeded(context)
++        StepSampler.apply(context)
          try {
              val client = HealthServices.getClient(context).passiveMonitoringClient
              if (!isEnabled(context)) {
-@@ -80,7 +95,7 @@ object HealthRecorder {
+@@ -78,11 +95,12 @@ object HealthRecorder {
+ 
+             val types = buildSet {
                  if (activity) {
-                     addAll(listOf(DataType.STEPS, DataType.DISTANCE, DataType.FLOORS, DataType.CALORIES))
+-                    addAll(listOf(DataType.STEPS, DataType.DISTANCE, DataType.FLOORS, DataType.CALORIES))
++                    addAll(listOf(DataType.DISTANCE, DataType.FLOORS, DataType.CALORIES))
++                    if (!ownSteps) add(DataType.STEPS)
                  }
 -                if (heart) add(DataType.HEART_RATE_BPM)
 +                if (heart && !ownHeartRate) add(DataType.HEART_RATE_BPM)
              }.intersect(supported)
-             val sleep = activity &&
+-            val sleep = activity &&
++            val sleep = activity && !SleepWatch.isNeeded() &&
                  UserActivityState.USER_ACTIVITY_ASLEEP in capabilities.supportedUserActivityStates
-@@ -114,18 +129,6 @@ class PassiveHealthService : PassiveListenerService() {
+             if (types.isEmpty() && !sleep) {
+                 _problem.value = "Allow the health permissions first"
+@@ -114,18 +132,6 @@ class PassiveHealthService : PassiveListenerService() {
          private const val TAG = "PassiveHealthService"
          private const val KEY_ASLEEP_SINCE = "asleep_since"
          private const val MIN_SLEEP_S = 10 * 60L
@@ -670,7 +714,7 @@ index 4e206d2..6013a12 100644
      }
  
      override fun onNewDataPointsReceived(dataPoints: DataPointContainer) {
-@@ -153,7 +156,7 @@ class PassiveHealthService : PassiveListenerService() {
+@@ -153,7 +159,7 @@ class PassiveHealthService : PassiveListenerService() {
          val kept = HealthThinning.mergeIntervals(intervals) +
              HealthThinning.spaceHeartRates(heartRates, store.newestStart(HealthType.HEART_RATE))
          store.add(kept)
@@ -680,10 +724,55 @@ index 4e206d2..6013a12 100644
  
          heartRates.maxByOrNull { it.start }?.let { HealthGattServer.instance?.sendHeartRate(it) }
 diff --git a/app/src/main/java/com/watchbridge/health/HealthStore.kt b/app/src/main/java/com/watchbridge/health/HealthStore.kt
-index d31929f..666af57 100644
+index d31929f..1f07f18 100644
 --- a/app/src/main/java/com/watchbridge/health/HealthStore.kt
 +++ b/app/src/main/java/com/watchbridge/health/HealthStore.kt
-@@ -101,6 +101,21 @@ class HealthStore private constructor(context: Context) :
+@@ -4,6 +4,8 @@ import android.content.ContentValues
+ import android.content.Context
+ import android.database.sqlite.SQLiteDatabase
+ import android.database.sqlite.SQLiteOpenHelper
++import android.os.Build
++import android.util.Log
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.StateFlow
+ import kotlinx.coroutines.flow.asStateFlow
+@@ -21,6 +23,7 @@ class HealthStore private constructor(context: Context) :
+         private const val KEY_STORE_ID = "store_id"
+         private const val KEY_ACKED_ID = "acked_id"
+         private const val KEY_ACKED_AT = "acked_at"
++        private const val KEY_SLEEP_AGAIN = "sleep_sent_again"
+         private const val KEEP_S = 30 * 24 * 3600L
+ 
+         @Volatile
+@@ -82,6 +85,27 @@ class HealthStore private constructor(context: Context) :
+         _revision.value++
+     }
+ 
++    /**
++     * Nights from before records were sent one by one never arrived, although the iPhone took
++     * them for received. With new ids they are new to it.
++     */
++    @Synchronized
++    fun sendSleepAgainOnce() {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S || prefs.getBoolean(KEY_SLEEP_AGAIN, false)) return
++        val nights = since(0).filter { it.type == HealthType.SLEEP }
++        val db = writableDatabase
++        db.beginTransaction()
++        try {
++            db.delete("records", "type = ?", arrayOf(HealthType.SLEEP.code.toString()))
++            add(nights)
++            db.setTransactionSuccessful()
++        } finally {
++            db.endTransaction()
++        }
++        prefs.edit().putBoolean(KEY_SLEEP_AGAIN, true).apply()
++        Log.i("HealthStore", "${nights.size} parts of sleep to send again")
++    }
++
+     @Synchronized
+     fun after(id: Long, limit: Int): List<HealthRecord> =
+         readableDatabase.query(
+@@ -101,6 +125,21 @@ class HealthStore private constructor(context: Context) :
              }
          }
  
@@ -1082,6 +1171,159 @@ index 0000000..5aa787a
 +        prefs.edit().putLong(KEY_UNTIL, night.last().last).apply()
 +        store.add(night.map { HealthRecord(HealthType.SLEEP, it.first, it.last, 1.0) })
 +        Log.i(TAG, "A night in ${night.size} parts, ${night.sumOf { it.last - it.first } / 60} minutes asleep")
++    }
++}
+diff --git a/app/src/main/java/com/watchbridge/health/StepSampler.kt b/app/src/main/java/com/watchbridge/health/StepSampler.kt
+new file mode 100644
+index 0000000..3ee8306
+--- /dev/null
++++ b/app/src/main/java/com/watchbridge/health/StepSampler.kt
+@@ -0,0 +1,147 @@
++package com.watchbridge.health
++
++import android.Manifest
++import android.content.Context
++import android.hardware.Sensor
++import android.hardware.SensorEvent
++import android.hardware.SensorEventListener
++import android.hardware.SensorManager
++import android.os.Build
++import android.os.Handler
++import android.os.HandlerThread
++import android.os.SystemClock
++import android.util.Log
++
++/**
++ * Steps on Android 11, straight from the watch's step counter. On the SM-R800 port, Health
++ * Services can fall back to the Pixel Watch's own sensor hub, which isn't there: it then accepts
++ * the request and never sends a step. Only steps: distance and calories would be guesses.
++ */
++object StepSampler {
++
++    private const val TAG = "StepSampler"
++    private const val KEY_TOTAL = "steps_total"
++    private const val KEY_TOTAL_AT = "steps_total_at"
++
++    private var manager: SensorManager? = null
++    private var thread: HandlerThread? = null
++    private var listener: SensorEventListener? = null
++
++    private fun sensor(context: Context): Sensor? =
++        context.getSystemService(SensorManager::class.java).getDefaultSensor(Sensor.TYPE_STEP_COUNTER, false)
++
++    /** Whether steps come from here instead of from Health Services. */
++    fun isNeeded(context: Context): Boolean =
++        Build.VERSION.SDK_INT < Build.VERSION_CODES.S && sensor(context) != null
++
++    /** Starts or stops, to match the setting. Safe to call again. */
++    @Synchronized
++    fun apply(context: Context) {
++        val wanted = isNeeded(context) && HealthRecorder.isEnabled(context) &&
++            HealthRecorder.isGranted(context, Manifest.permission.ACTIVITY_RECOGNITION)
++        if (wanted == (listener != null)) return
++        if (!wanted) {
++            manager?.unregisterListener(listener)
++            thread?.quitSafely()
++            manager = null
++            thread = null
++            listener = null
++            Log.i(TAG, "Stopped")
++            return
++        }
++        val app = context.applicationContext
++        val steps = sensor(app) ?: return
++        val sensors = app.getSystemService(SensorManager::class.java)
++        val worker = HandlerThread(TAG).apply { start() }
++        val handler = Handler(worker.looper)
++        val prefs = app.getSharedPreferences(HealthStore.PREFS_NAME, Context.MODE_PRIVATE)
++        val bootAt = (System.currentTimeMillis() - SystemClock.elapsedRealtime()) / 1000
++        val counter = StepCounter(prefs.getLong(KEY_TOTAL, -1), prefs.getLong(KEY_TOTAL_AT, 0), bootAt)
++
++        fun keep(record: HealthRecord?) {
++            // Together with the record, so that a restart neither loses steps nor counts them twice
++            if (record == null) return
++            HealthStore.get(app).add(listOf(record))
++            prefs.edit().putLong(KEY_TOTAL, counter.total).putLong(KEY_TOTAL_AT, record.end).apply()
++            HealthRecorder.refreshGlances(app)
++            Log.i(TAG, "Kept steps of ${record.end - record.start} s")
++        }
++
++        val flush = Runnable { keep(counter.flush(System.currentTimeMillis() / 1000)) }
++        val receiver = object : SensorEventListener {
++            override fun onSensorChanged(event: SensorEvent) {
++                keep(counter.add(event.values[0].toLong(), System.currentTimeMillis() / 1000))
++                handler.removeCallbacks(flush)
++                handler.postDelayed(flush, StepCounter.INTERVAL_S * 1000)
++            }
++
++            override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) = Unit
++        }
++        if (!sensors.registerListener(receiver, steps, SensorManager.SENSOR_DELAY_NORMAL, handler)) {
++            worker.quitSafely()
++            Log.w(TAG, "The step counter refused")
++            return
++        }
++        manager = sensors
++        thread = worker
++        listener = receiver
++        Log.i(TAG, "Counting steps")
++    }
++}
++
++/**
++ * Turns the counter's running total into steps per five minutes. [total] and [totalAt] are what
++ * was last recorded, or -1; the counter starts over with every start of the watch, at [bootAt].
++ * All times are seconds since 1970.
++ */
++class StepCounter(total: Long, totalAt: Long, bootAt: Long) {
++
++    companion object {
++        const val INTERVAL_S = 300L
++        /** Nobody runs faster; more is a counter gone wrong. */
++        private const val MAX_PER_SECOND = 5
++        private const val SLACK = 50
++        /** What was missed while Galaxios wasn't running isn't spread over half a day. */
++        private const val MAX_CATCH_UP_S = 3600L
++    }
++
++    /** Everything up to this total is recorded. */
++    var total: Long = if (totalAt >= bootAt) total else 0
++        private set
++    /** Never seen before: the first total only says where to count from. */
++    private var known = total >= 0
++    private var since = maxOf(totalAt, bootAt)
++    private var latest = this.total
++
++    /** Takes the counter's total; returns a finished interval, if there is one. */
++    fun add(now: Long, at: Long): HealthRecord? {
++        if (!known) {
++            known = true
++            total = now
++            latest = now
++            since = at
++            return null
++        }
++        if (now < latest) {
++            // The sensor service was restarted; steps of the running interval still count
++            total -= latest
++            latest = 0
++        }
++        if (now == latest) return null
++        // After a pause, the interval starts with the first new step
++        if (latest == total && at - since > INTERVAL_S) since = maxOf(since, at - MAX_CATCH_UP_S)
++        if (latest == total && now - latest <= SLACK) since = maxOf(since, at - 60)
++        latest = now
++        return if (at - since >= INTERVAL_S) flush(at) else null
++    }
++
++    fun flush(at: Long): HealthRecord? {
++        val steps = latest - total
++        if (steps <= 0) return null
++        val start = minOf(since, at - 1)
++        total = latest
++        since = at
++        if (steps > (at - start) * MAX_PER_SECOND + SLACK) return null
++        return HealthRecord(HealthType.STEPS, start, at, steps.toDouble())
 +    }
 +}
 diff --git a/app/src/main/java/com/watchbridge/phone/VoiceMemo.kt b/app/src/main/java/com/watchbridge/phone/VoiceMemo.kt
@@ -1824,6 +2066,77 @@ index 0000000..0dce84b
 +    fun `on a table it looks less and less often`() {
 +        val waits = (0..12).map { HeartRateSampler.waitMs(it) / 60_000 }
 +        assertEquals(listOf(11L, 11L, 11L, 22L, 33L, 44L, 55L, 60L, 60L), waits.take(9))
++    }
++}
+diff --git a/app/src/test/java/com/watchbridge/health/StepCounterTest.kt b/app/src/test/java/com/watchbridge/health/StepCounterTest.kt
+new file mode 100644
+index 0000000..193d819
+--- /dev/null
++++ b/app/src/test/java/com/watchbridge/health/StepCounterTest.kt
+@@ -0,0 +1,65 @@
++package com.watchbridge.health
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class StepCounterTest {
++    private val boot = 1_000_000L
++
++    /** Feeds one total per ten seconds and returns everything recorded. */
++    private fun walk(counter: StepCounter, from: Long, start: Long, seconds: Int, perTen: Int): List<HealthRecord> {
++        val kept = mutableListOf<HealthRecord>()
++        for (i in 1..seconds / 10) counter.add(from + i * perTen, start + i * 10)?.let { kept += it }
++        counter.flush(start + seconds + 300)?.let { kept += it }
++        return kept
++    }
++
++    @Test
++    fun `the first total ever only sets the start`() {
++        val counter = StepCounter(-1, 0, boot)
++        assertNull(counter.add(5000, boot + 9000))
++        val kept = walk(counter, 5000, boot + 9000, 900, 18)
++        assertEquals(90 * 18.0, kept.sumOf { it.value }, 0.0)
++        assertTrue(kept.all { it.end - it.start <= 700 })
++    }
++
++    @Test
++    fun `nothing is lost or counted twice over a restart of the app`() {
++        val first = StepCounter(100, boot + 500, boot)
++        val kept = walk(first, 100, boot + 600, 600, 15)
++        assertEquals(900.0, kept.sumOf { it.value }, 0.0)
++        val second = StepCounter(first.total, kept.last().end, boot)
++        assertNull(second.add(1000, boot + 2000))
++        assertNull(second.flush(boot + 2400))
++        second.add(1020, boot + 2500)
++        assertEquals(20.0, second.flush(boot + 2800)!!.value, 0.0)
++    }
++
++    @Test
++    fun `the counter starts over with the watch`() {
++        val counter = StepCounter(9000, boot - 100, boot)
++        val kept = listOfNotNull(counter.add(200, boot + 400), counter.flush(boot + 700))
++        assertEquals(200.0, kept.single().value, 0.0)
++        assertTrue(kept.single().start >= boot)
++    }
++
++    @Test
++    fun `a restarted sensor service keeps the running interval`() {
++        val counter = StepCounter(1000, boot + 100, boot)
++        assertNull(counter.add(1040, boot + 110))
++        assertNull(counter.add(10, boot + 120))
++        assertEquals(50.0, counter.flush(boot + 420)!!.value, 0.0)
++        assertEquals(10L, counter.total)
++    }
++
++    @Test
++    fun `a jump no legs could make is dropped`() {
++        val counter = StepCounter(0, boot + 100, boot)
++        assertNull(counter.add(50_000, boot + 110))
++        assertNull(counter.flush(boot + 410))
++        counter.add(50_030, boot + 500)
++        assertEquals(30.0, counter.flush(boot + 800)!!.value, 0.0)
 +    }
 +}
 diff --git a/install-watch.ps1 b/install-watch.ps1

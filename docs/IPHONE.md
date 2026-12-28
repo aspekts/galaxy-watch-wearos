@@ -81,7 +81,7 @@ Galaxios fails.
    there, lacked one that does, and used a call that is missing (asking for the iPhone's
    notification service in the watch's Bluetooth broadcast). WatchBridge and WristLink, which
    say they support Wear OS 3, have the same three problems in their code. With the patch, the
-   app builds, its 70 tests pass, and Google's checker finds no call that Android 11 lacks.
+   app builds, its 75 tests pass, and Google's checker finds no call that Android 11 lacks.
 
    Without that broadcast the iPhone does not list the watch in Settings. So the first
    connection comes from a Bluetooth app on the iPhone, after which the watch asks to pair. That
@@ -112,6 +112,17 @@ Galaxios fails.
    on the second night, so it says little). It is written once the night
    has been over for half an hour. **Fitted to two nights of one person**, so treat the
    times as rough: reading in bed without touching the watch counts as sleep.
+5. **Records sent in batches were lost.** The watch packed as many records into one message as the
+   iPhone's packet size allowed, but Galaxios itself then lowers that size to 256. Android 11 cut
+   the messages to 253 bytes, the iPhone dropped them, and still confirmed the batch. In the logs
+   of 26 and 27 December that hit batches of 85 and 31 records; on 28 December it took a night's
+   sleep and 12 hours of heart rate. The patch sends one record per message, and sends the sleep
+   once more. Other records lost before that stay on the watch. **Not yet tried on a watch.**
+6. **Steps stopped.** Health Services is meant to use the ordinary sensors
+   (`payload/android-helper.sh` sets that), but since 26 December it asks for the Pixel Watch's
+   sensor hub again ("Failed to register with ContextHub") and reports nothing. Why the setting
+   did not hold is not known. The patched app now reads the step counter itself. No distance or
+   calories, which it would have to guess. **Not yet tried on a watch.**
 
 ## Steps
 
