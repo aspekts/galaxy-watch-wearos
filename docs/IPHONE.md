@@ -123,9 +123,11 @@ Galaxios fails.
    (`payload/android-helper.sh` sets that), but since 26 December it asks for the Pixel Watch's
    sensor hub again ("Failed to register with ContextHub") and reports nothing. Why the setting
    did not hold is not known. The patched app now reads the step counter itself. No distance or
-   calories, which it would have to guess. On a watch it gets the counter's events; **a stored
-   interval of steps has not been seen yet.** Health Services crashed once when it was told to
-   leave steps out, and restarted by itself.
+   calories, which it would have to guess. On a watch, two intervals of about five minutes
+   were stored and confirmed by the iPhone on 29 December. No wake locks or alarms for it, and
+   Galaxios as a whole used 20 seconds of processor time in 9 h 44 min. How exact the count is has
+   not been checked. Health Services crashed once when it was told to leave steps out, and
+   restarted by itself.
 
 ## Steps
 
