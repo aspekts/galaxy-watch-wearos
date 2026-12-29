@@ -117,12 +117,15 @@ Galaxios fails.
    the messages to 253 bytes, the iPhone dropped them, and still confirmed the batch. In the logs
    of 26 and 27 December that hit batches of 85 and 31 records; on 28 December it took a night's
    sleep and 12 hours of heart rate. The patch sends one record per message, and sends the sleep
-   once more. Other records lost before that stay on the watch. **Not yet tried on a watch.**
+   once more. Other records lost before that stay on the watch. On a watch, three records went out
+   as three whole messages and the iPhone confirmed them.
 6. **Steps stopped.** Health Services is meant to use the ordinary sensors
    (`payload/android-helper.sh` sets that), but since 26 December it asks for the Pixel Watch's
    sensor hub again ("Failed to register with ContextHub") and reports nothing. Why the setting
    did not hold is not known. The patched app now reads the step counter itself. No distance or
-   calories, which it would have to guess. **Not yet tried on a watch.**
+   calories, which it would have to guess. On a watch it gets the counter's events; **a stored
+   interval of steps has not been seen yet.** Health Services crashed once when it was told to
+   leave steps out, and restarted by itself.
 
 ## Steps
 
